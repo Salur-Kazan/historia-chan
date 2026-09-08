@@ -1,0 +1,6 @@
+PySide6
+requests
+numpy
+sounddevice
+faster-whisper
+kokoro

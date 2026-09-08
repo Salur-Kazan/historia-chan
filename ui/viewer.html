@@ -1,0 +1,1829 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+
+    <meta
+        name="viewport"
+        content="width=device-width, initial-scale=1.0"
+    />
+
+    <title>Historia VRM Renderer</title>
+
+    <style>
+        html,
+        body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #222222;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        /* --------------------------------------------------------
+         * Startup loading screen
+         * -------------------------------------------------------- */
+        #loading-screen {
+            position: fixed;
+            inset: 0;
+            z-index: 9999;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: #222222;
+            transition: opacity 0.35s ease;
+        }
+
+        #loading-screen.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .loading-spinner {
+            width: 44px;
+            height: 44px;
+            border: 4px solid rgba(255, 255, 255, 0.18);
+            border-top-color: rgba(255, 255, 255, 0.95);
+            border-radius: 50%;
+            animation: loading-spin 0.85s linear infinite;
+        }
+
+        @keyframes loading-spin {
+            from {
+                transform: rotate(0deg);
+            }
+            to {
+                transform: rotate(360deg);
+            }
+        }
+    </style>
+</head>
+
+<body>
+
+<div id="loading-screen" aria-label="Loading">
+    <div class="loading-spinner"></div>
+</div>
+
+<script type="importmap">
+{
+    "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.185.1/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.185.1/examples/jsm/",
+        "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.5.5/lib/three-vrm.module.min.js",
+        "@pixiv/three-vrm-animation": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm-animation@3.5.5/lib/three-vrm-animation.module.min.js"
+    }
+}
+</script>
+
+<script type="module">
+
+    import * as THREE from 'three';
+
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    import {
+        VRMLoaderPlugin,
+        VRMUtils
+    } from '@pixiv/three-vrm';
+
+    import {
+        VRMAnimationLoaderPlugin,
+        createVRMAnimationClip
+    } from '@pixiv/three-vrm-animation';
+
+
+    // ============================================================
+    // PATHS
+    // ============================================================
+
+    /*
+     * This HTML file is assumed to be located one folder below
+     * the folder containing "assets".
+     *
+     * Example:
+     *
+     * project/
+     * ├── assets/
+     * │   ├── VRM/
+     * │   │   └── Historia.vrm
+     * │   │
+     * │   └── VRMA/
+     * │       ├── Angry.vrma
+     * │       ├── Sad.vrma
+     * │       └── ...
+     * │
+     * └── renderer/
+     *     └── index.html   <-- this file
+     */
+
+    const VRM_MODEL_URL = '../assets/vrm/Historia.vrm';
+
+    const VRMA_DIRECTORY = '../assets/vrma/';
+
+    const GREETING_VRMA_URL = '../assets/vrma/Greeting.vrma';
+    const IDLE_VRMA_URL = '../assets/vrma/idle.vrma';
+
+
+    // ============================================================
+    // THREE.JS SETUP
+    // ============================================================
+
+    const renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: false
+    });
+
+    renderer.setPixelRatio(window.devicePixelRatio);
+
+    renderer.setSize(
+        window.innerWidth,
+        window.innerHeight
+    );
+
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    document.body.appendChild(renderer.domElement);
+    renderer.domElement.style.visibility = 'hidden';
+
+
+    // ------------------------------------------------------------
+    // Camera
+    // ------------------------------------------------------------
+
+    /*
+     * No OrbitControls.
+     *
+     * The camera is controlled internally by the renderer.
+     * You can change these values to fit Historia's model.
+     */
+
+    const camera = new THREE.PerspectiveCamera(
+        30.0,
+        window.innerWidth / window.innerHeight,
+        0.1,
+        20.0
+    );
+
+	camera.position.set(0.0, 1.35, 1.10);
+	camera.lookAt(0.0, 1.35, 0.0);
+
+
+    // ------------------------------------------------------------
+    // Scene
+    // ------------------------------------------------------------
+
+    const scene = new THREE.Scene();
+
+    scene.background = new THREE.Color(0x222222);
+
+    // Background / environment group
+    const backgroundGroup = new THREE.Group();
+
+    scene.add(backgroundGroup);
+
+
+    // ------------------------------------------------------------
+    // Lighting
+    // ------------------------------------------------------------
+
+    /*
+     * Fixed lighting.
+     *
+     * There are no UI controls for this.
+     */
+
+	const directionalLight = new THREE.DirectionalLight(
+		0xffffff,
+		3.0
+	);
+
+	directionalLight.position.set(1.0, 1.0, 1.0);
+
+	scene.add(directionalLight);
+
+
+    const ambientLight = new THREE.AmbientLight(
+        0xffffff,
+        1.0
+    );
+
+    scene.add(ambientLight);
+
+
+    // ============================================================
+    // LOADER
+    // ============================================================
+
+    const loader = new GLTFLoader();
+
+    loader.crossOrigin = 'anonymous';
+
+    const backgroundLoader = new GLTFLoader();
+
+    backgroundLoader.crossOrigin = 'anonymous';
+
+
+    // VRM support
+    loader.register((parser) => {
+        return new VRMLoaderPlugin(parser);
+    });
+
+
+    // VRMA support
+    loader.register((parser) => {
+        return new VRMAnimationLoaderPlugin(parser);
+    });
+
+    // ============================================================
+    // BROWSER AUDIO (Web Audio API)
+    // ============================================================
+
+    let audioCtx = null;
+    let analyserNode = null;
+    let analyserData = null;
+    let audioSourceNode = null;
+    let mouthLevel = 0;
+
+    function ensureAudioContext() {
+        if (!audioCtx) {
+            audioCtx = new AudioContext();
+            analyserNode = audioCtx.createAnalyser();
+            analyserNode.fftSize = 512;
+            analyserNode.smoothingTimeConstant = 0.4;
+            analyserData = new Uint8Array(analyserNode.fftSize);
+            analyserNode.connect(audioCtx.destination);
+        }
+        // Resume if the browser suspended it (autoplay policy)
+        if (audioCtx.state === 'suspended') {
+            audioCtx.resume();
+        }
+    }
+
+    function decodeAndPlayBase64PCM(base64Data, sampleRate) {
+        ensureAudioContext();
+
+        // Strip the data: prefix if present
+        const raw = base64Data.includes(',')
+            ? base64Data.split(',')[1]
+            : base64Data;
+
+        const binaryString = atob(raw);
+        const bytes = new Uint8Array(binaryString.length);
+        for (let i = 0; i < binaryString.length; i++) {
+            bytes[i] = binaryString.charCodeAt(i);
+        }
+
+        // Interpret as 16-bit little-endian PCM
+        const int16 = new Int16Array(bytes.buffer);
+        const float32 = new Float32Array(int16.length);
+        for (let i = 0; i < int16.length; i++) {
+            float32[i] = int16[i] / 32768.0;
+        }
+
+        const audioBuffer = audioCtx.createBuffer(
+            1,
+            float32.length,
+            sampleRate
+        );
+        audioBuffer.copyToChannel(float32, 0);
+
+        // Disconnect any previous source
+        if (audioSourceNode) {
+            try { audioSourceNode.disconnect(); } catch (e) { /* already stopped */ }
+        }
+
+        audioSourceNode = audioCtx.createBufferSource();
+        audioSourceNode.buffer = audioBuffer;
+        audioSourceNode.connect(analyserNode);
+
+        // When audio actually finishes playing, fade the mouth shut
+        audioSourceNode.onended = () => {
+            fadeMouthShut(200);
+            speechActive = false;
+        };
+
+        audioSourceNode.start();
+    }
+
+    // ============================================================
+    // BACKGROUNDS
+    // ============================================================
+
+    const BACKGROUND_MODEL_URL =
+    '../assets/background/mainbackground.glb';
+
+    function loadBackground() {
+
+        return new Promise((resolve, reject) => {
+
+            backgroundLoader.load(
+
+                BACKGROUND_MODEL_URL,
+
+                (gltf) => {
+
+                    const mainbackground = gltf.scene;
+
+                    mainbackground.position.set(
+                        -0.45,
+                        0,
+                        1.60
+                    );
+
+                    mainbackground.rotation.set(
+                        0,
+                        4.70,
+                        0
+                    );
+
+                    mainbackground.scale.set(
+                        1,
+                        1,
+                        1
+                    );
+
+                    backgroundGroup.add(mainbackground);
+
+                    console.log(
+                        'mainbackground background loaded:',
+                        mainbackground
+                    );
+
+                    resolve(mainbackground);
+                },
+
+                (progress) => {
+
+                    if (progress.total) {
+
+                        const percent =
+                            (
+                                progress.loaded /
+                                progress.total
+                            ) * 100;
+
+                        console.log(
+                            `Loading mainbackground: ${percent.toFixed(1)}%`
+                        );
+
+                    }
+
+                },
+
+                (error) => {
+
+                    console.error(
+                        'Failed to load mainbackground background:',
+                        error
+                    );
+
+                    reject(error);
+
+                }
+
+            );
+
+        });
+
+    }
+
+    // ============================================================
+    // VRM STATE
+    // ============================================================
+
+    let currentVrm = null;
+
+    let currentMixer = null;
+
+    let currentAction = null;
+
+    let currentAnimationClip = null;
+
+    // Preloaded startup animations. They are loaded before the renderer is shown.
+    let greetingAnimationClip = null;
+    let idleAnimationClip = null;
+    // Cache for loaded VRMA clips so we don't re-fetch
+    // the same .vrma file every time.
+    const vrmaClipCache = new Map();
+    let greetingTimeout = null;
+
+
+    /*
+     * Used when switching animations.
+     *
+     * This gives the model a smooth transition instead of
+     * instantly snapping from one animation to another.
+     */
+
+    const CROSSFADE_DURATION = 0.5;
+
+
+    // ============================================================
+    // LOAD VRM
+    // ============================================================
+
+    async function loadVRM(url) {
+
+        return new Promise((resolve, reject) => {
+
+            loader.load(
+                url,
+
+                (gltf) => {
+
+                    const vrm = gltf.userData.vrm;
+
+                    if (!vrm) {
+
+                        reject(
+                            new Error(
+                                'The loaded file does not contain a VRM model.'
+                            )
+                        );
+
+                        return;
+                    }
+
+
+                    // ------------------------------------------------
+                    // Performance optimizations
+                    // ------------------------------------------------
+
+                    VRMUtils.removeUnnecessaryVertices(
+                        gltf.scene
+                    );
+
+                    VRMUtils.combineSkeletons(
+                        gltf.scene
+                    );
+
+                    VRMUtils.combineMorphs(
+                        vrm
+                    );
+
+
+                    // ------------------------------------------------
+                    // Disable frustum culling
+                    // ------------------------------------------------
+
+                    vrm.scene.traverse((object) => {
+
+                        object.frustumCulled = false;
+
+                    });
+
+
+                    // ------------------------------------------------
+                    // Remove old model if necessary
+                    // ------------------------------------------------
+
+                    if (currentVrm) {
+
+                        scene.remove(
+                            currentVrm.scene
+                        );
+
+                        VRMUtils.deepDispose(
+                            currentVrm.scene
+                        );
+
+                    }
+
+
+                    // ------------------------------------------------
+                    // Stop old animation
+                    // ------------------------------------------------
+
+                    if (currentAction) {
+
+                        currentAction.stop();
+
+                        currentAction = null;
+
+                    }
+
+
+                    currentAnimationClip = null;
+
+
+                    // ------------------------------------------------
+                    // Add model
+                    // ------------------------------------------------
+
+                    scene.add(vrm.scene);
+
+
+                    /*
+                     * VRM models normally face the opposite direction
+                     * from the default Three.js camera direction.
+                     */
+
+                    vrm.scene.rotation.y = Math.PI;
+
+
+                    currentVrm = vrm;
+                    // Invalidate cached VRMA clips — they were
+                    // retargeted to the old model's bones.
+                    vrmaClipCache.clear();
+
+                    // ------------------------------------------------
+                    // Create animation mixer
+                    // ------------------------------------------------
+
+                    currentMixer = new THREE.AnimationMixer(
+                        vrm.scene
+                    );
+
+
+                    console.log(
+                        'Historia VRM loaded:',
+                        vrm
+                    );
+
+
+                    resolve(vrm);
+                },
+
+                (progress) => {
+
+                    if (progress.total) {
+
+                        const percent =
+                            (
+                                progress.loaded /
+                                progress.total
+                            ) * 100;
+
+                        console.log(
+                            `Loading Historia.vrm: ${percent.toFixed(1)}%`
+                        );
+
+                    }
+
+                },
+
+                (error) => {
+
+                    console.error(
+                        'Failed to load Historia.vrm:',
+                        error
+                    );
+
+                    reject(error);
+
+                }
+            );
+
+        });
+
+    }
+
+
+    // ============================================================
+    // LOAD VRMA
+    // ============================================================
+
+    async function loadVRMA(url) {
+
+        if (!currentVrm) {
+
+            throw new Error(
+                'Historia.vrm has not been loaded yet.'
+            );
+
+        }
+
+        // Return cached clip if we already loaded this URL
+        if (vrmaClipCache.has(url)) {
+            return vrmaClipCache.get(url);
+        }
+
+        return new Promise((resolve, reject) => {
+
+            loader.load(
+                url,
+
+                (gltf) => {
+
+                    const animations =
+                        gltf.userData.vrmAnimations;
+
+                    const vrmAnimation =
+                        animations &&
+                        animations[0];
+
+                    if (!vrmAnimation) {
+                        reject(
+                            new Error(
+                                `No VRM animation found in ${url}`
+                            )
+                        );
+                        return;
+                    }
+
+                    const clip =
+                        createVRMAnimationClip(
+                            vrmAnimation,
+                            currentVrm
+                        );
+
+                    if (!clip) {
+                        reject(
+                            new Error(
+                                `Could not create animation clip from ${url}`
+                            )
+                        );
+                        return;
+                    }
+
+                    vrmaClipCache.set(url, clip);
+                    resolve(clip);
+
+                },
+
+                undefined,
+
+                (error) => {
+
+                    console.error(
+                        'Failed to load VRMA:',
+                        url,
+                        error
+                    );
+
+                    reject(error);
+
+                }
+            );
+
+        });
+
+    }
+
+
+    // ============================================================
+    // PLAY VRMA
+    // ============================================================
+
+    function playAnimationClip(clip, options = {}) {
+
+        if (!currentVrm || !currentMixer || !clip) {
+
+            throw new Error(
+                'Cannot play animation before the VRM and animation clip are loaded.'
+            );
+
+        }
+
+        const {
+            loop = true,
+            fadeDuration = CROSSFADE_DURATION
+        } = options;
+
+        const mixer = currentMixer;
+        const action = mixer.clipAction(clip);
+
+        action.reset();
+
+        if (loop) {
+
+            action.setLoop(
+                THREE.LoopRepeat,
+                Infinity
+            );
+
+            action.clampWhenFinished = false;
+
+        } else {
+
+            action.setLoop(
+                THREE.LoopOnce,
+                1
+            );
+
+            action.clampWhenFinished = true;
+
+        }
+
+        if (currentAction && currentAction !== action) {
+
+            action.crossFadeFrom(
+                currentAction,
+                fadeDuration,
+                false
+            );
+
+        }
+
+        action.play();
+
+        currentAction = action;
+        currentAnimationClip = clip;
+
+        return action;
+
+    }
+
+    async function playVRMA(url, options = {}) {
+
+        if (!currentVrm) {
+
+            throw new Error(
+                'Historia.vrm is not loaded.'
+            );
+
+        }
+
+
+        const {
+
+            loop = true,
+
+            fadeDuration = CROSSFADE_DURATION
+
+        } = options;
+
+
+        try {
+
+            const clip = await loadVRMA(url);
+
+
+            const action = playAnimationClip(clip, {
+                loop,
+                fadeDuration
+            });
+
+            console.log(
+                'Playing VRMA:',
+                url
+            );
+
+            return action;
+
+        } catch (error) {
+
+            console.error(
+                'Could not play VRMA:',
+                url,
+                error
+            );
+
+            throw error;
+
+        }
+
+    }
+
+
+    // ============================================================
+    // STOP CURRENT ANIMATION
+    // ============================================================
+
+    function stopAnimation() {
+
+        if (!currentAction) {
+
+            return;
+
+        }
+
+
+        currentAction.stop();
+
+        currentAction = null;
+
+        currentAnimationClip = null;
+
+
+        /*
+         * Reset the VRM to its default pose.
+         *
+         * This is NOT a UI feature.
+         * It is simply a programmatic renderer function.
+         */
+
+        if (currentVrm) {
+
+            currentVrm.humanoid.resetNormalizedPose();
+
+            currentVrm.humanoid.resetRawPose();
+
+            // Only reset expressions if speech is NOT active,
+            // otherwise the mouth visemes get wiped mid-sentence.
+            if (!speechActive) {
+                currentVrm.expressionManager?.resetValues();
+            }
+
+            currentVrm.lookAt?.reset();
+
+        }
+
+    }
+
+
+    // ============================================================
+    // PAUSE / RESUME
+    // ============================================================
+
+    function pauseAnimation() {
+
+        if (currentAction) {
+
+            currentAction.paused = true;
+
+        }
+
+    }
+
+
+    function resumeAnimation() {
+
+        if (currentAction) {
+
+            currentAction.paused = false;
+
+        }
+
+    }
+
+
+    // ============================================================
+    // EXPRESSIONS
+    // ============================================================
+
+    /*
+     * These functions are intentionally exposed for your
+     * AI behavior system.
+     *
+     * There is NO face editor in the renderer.
+     */
+
+    function setExpression(
+        expressionName,
+        weight
+    ) {
+
+        if (!currentVrm) {
+
+            return;
+
+        }
+
+
+        if (!currentVrm.expressionManager) {
+
+            console.warn(
+                'Historia has no expression manager.'
+            );
+
+            return;
+
+        }
+
+
+        currentVrm.expressionManager.setValue(
+            expressionName,
+            weight
+        );
+
+    }
+
+
+    function resetExpressions() {
+
+        if (!currentVrm) {
+
+            return;
+
+        }
+
+
+        currentVrm.expressionManager?.resetValues();
+
+    }
+
+
+    // ============================================================
+    // SPEECH / MOUTH LIP SYNC
+    // ============================================================
+
+    /*
+     * The VRM expression system already contains the mouth shapes.
+     * We support both standard VRM 1.0 names (aa/ih/ou/ee/oh) and
+     * common custom names (a/i/u/e/o/ı). This makes the renderer work
+     * even when Historia's model used custom blendshape names.
+     */
+
+    const mouthExpressionAliases = {
+        aa: [
+            'aa', 'a', 'A', 'あ', 'mouth_a', 'mouthA'
+        ],
+        ih: [
+            'ih', 'i', 'I', 'ı', 'İ', 'い', 'mouth_i', 'mouthI'
+        ],
+        ou: [
+            'ou', 'u', 'U', 'う', 'ı', 'mouth_u', 'mouthU'
+        ],
+        ee: [
+            'ee', 'e', 'E', 'え', 'mouth_e', 'mouthE'
+        ],
+        oh: [
+            'oh', 'o', 'O', 'お', 'mouth_o', 'mouthO'
+        ]
+    };
+
+    const mouthVisemeOrder = [
+        'aa',
+        'ih',
+        'ou',
+        'ee',
+        'oh'
+    ];
+
+    let speechActive = false;
+    let speechText = '';
+    let speechStartedAt = 0;
+    let speechPhonemeIndex = 0;
+    let speechPhonemeUntil = 0;
+
+    function getExpressionNameSet() {
+        const manager = currentVrm?.expressionManager;
+
+        if (!manager) {
+            return new Set();
+        }
+
+        try {
+            if (typeof manager.getExpressionNames === 'function') {
+                return new Set(
+                    manager.getExpressionNames()
+                );
+            }
+        } catch (error) {
+            console.warn(
+                'Could not query VRM expression names:',
+                error
+            );
+        }
+
+        if (manager.expressionMap) {
+            return new Set(
+                Object.keys(manager.expressionMap)
+            );
+        }
+
+        return new Set();
+    }
+
+    function resolveMouthExpressionName(
+        viseme,
+        availableNames
+    ) {
+
+        const aliases =
+            mouthExpressionAliases[viseme] || [];
+
+        for (const name of aliases) {
+            if (availableNames.has(name)) {
+                return name;
+            }
+        }
+
+        // Some exports use case-insensitive names.
+        const lowerNameMap = new Map();
+
+        for (const name of availableNames) {
+            lowerNameMap.set(
+                String(name).toLowerCase(),
+                name
+            );
+        }
+
+        for (const name of aliases) {
+            const found = lowerNameMap.get(
+                String(name).toLowerCase()
+            );
+
+            if (found) {
+                return found;
+            }
+        }
+
+        return null;
+    }
+
+    function setMouthViseme(
+        viseme,
+        weight
+    ) {
+
+        const manager = currentVrm?.expressionManager;
+
+        if (!manager) {
+            return;
+        }
+
+        const availableNames =
+            getExpressionNameSet();
+
+        // Zero every supported mouth shape first.
+        for (const name of mouthVisemeOrder) {
+            const expressionName =
+                resolveMouthExpressionName(
+                    name,
+                    availableNames
+                );
+
+            if (expressionName) {
+                manager.setValue(
+                    expressionName,
+                    0
+                );
+            }
+        }
+
+        const expressionName =
+            resolveMouthExpressionName(
+                viseme,
+                availableNames
+            );
+
+        if (expressionName) {
+            manager.setValue(
+                expressionName,
+                weight
+            );
+        }
+    }
+
+    function stopMouthExpressions() {
+        const manager = currentVrm?.expressionManager;
+
+        if (!manager) {
+            return;
+        }
+
+        const availableNames =
+            getExpressionNameSet();
+
+        for (const viseme of mouthVisemeOrder) {
+            const expressionName =
+                resolveMouthExpressionName(
+                    viseme,
+                    availableNames
+                );
+
+            if (expressionName) {
+                manager.setValue(
+                    expressionName,
+                    0
+                );
+            }
+        }
+    }
+
+    function chooseVisemeFromText(text) {
+        const normalized =
+            String(text || '')
+                .toLocaleLowerCase('tr-TR');
+
+        const vowels = [];
+
+        for (const char of normalized) {
+            if ('aâeıioöuü'.includes(char)) {
+                if ('aâ'.includes(char)) {
+                    vowels.push('aa');
+                } else if ('ıi'.includes(char)) {
+                    vowels.push('ih');
+                } else if ('uü'.includes(char)) {
+                    vowels.push('ou');
+                } else if ('e'.includes(char)) {
+                    vowels.push('ee');
+                } else if ('oö'.includes(char)) {
+                    vowels.push('oh');
+                }
+            }
+        }
+
+        if (!vowels.length) {
+            return (speechPhonemeIndex % 2 === 0)
+                ? 'ih'
+                : 'aa';
+        }
+
+        // Map elapsed time to a position in the vowel sequence.
+        // Rough estimate: ~250 ms per vowel (adjustable).
+        const MS_PER_VOWEL = 250;
+        const elapsed = performance.now() - speechStartedAt;
+        const idx = Math.floor(elapsed / MS_PER_VOWEL);
+
+        return vowels[idx % vowels.length];
+    }
+
+    function startSpeech(text, audioBase64, sampleRate) {
+        speechActive = true;
+        speechText = String(text || '');
+        speechStartedAt = performance.now();
+        speechPhonemeIndex = 0;
+        speechPhonemeUntil = 0;
+        mouthLevel = 0;
+
+        if (audioBase64 && sampleRate) {
+            decodeAndPlayBase64PCM(audioBase64, sampleRate);
+        }
+        // If no audio data was provided (fallback), the mouth
+        // will fall back to a gentle open/close cycle.
+    }
+
+    function stopSpeech() {
+        speechActive = false;
+        speechText = '';
+        speechPhonemeIndex = 0;
+        speechPhonemeUntil = 0;
+
+        // Stop the browser audio immediately
+        if (audioSourceNode) {
+            try { audioSourceNode.onended = null; } catch (e) {}
+            try { audioSourceNode.stop(); } catch (e) {}
+            audioSourceNode = null;
+        }
+
+        // Fade the mouth shut over 200 ms instead of snapping to 0
+        fadeMouthShut(200);
+    }
+
+    let fadeMouthRaf = null;
+
+    function fadeMouthShut(durationMs) {
+        if (fadeMouthRaf) {
+            cancelAnimationFrame(fadeMouthRaf);
+            fadeMouthRaf = null;
+        }
+
+        const manager = currentVrm?.expressionManager;
+        if (!manager) return;
+
+        const availableNames = getExpressionNameSet();
+        const start = performance.now();
+
+        // Capture current values so we fade from them
+        const currentValues = {};
+        for (const viseme of mouthVisemeOrder) {
+            const name = resolveMouthExpressionName(viseme, availableNames);
+            if (name) {
+                currentValues[name] = manager.getValue(name) || 0;
+            }
+        }
+
+        function tick(now) {
+            const t = Math.min((now - start) / durationMs, 1);
+            const scale = 1 - t;
+
+            for (const [name, val] of Object.entries(currentValues)) {
+                manager.setValue(name, val * scale);
+            }
+
+            mouthLevel = 0;
+
+            if (t < 1) {
+                fadeMouthRaf = requestAnimationFrame(tick);
+            } else {
+                fadeMouthRaf = null;
+            }
+        }
+
+        fadeMouthRaf = requestAnimationFrame(tick);
+    }
+
+    function updateSpeech() {
+        if (!speechActive || !currentVrm) return;
+
+        const now = performance.now();
+
+        // Guard: if the model was swapped mid-speech, stop cleanly
+        if (!currentVrm.expressionManager) {
+            speechActive = false;
+            fadeMouthShut(100);
+            return;
+        }
+
+        // ---- Mouth open amount ----
+        // If we have a real analyser, drive the mouth from audio RMS.
+        // Otherwise (no audio data was sent), use a gentle fallback.
+        let openAmount;
+
+        if (analyserNode) {
+            analyserNode.getByteTimeDomainData(analyserData);
+            let sum = 0;
+            for (let i = 0; i < analyserData.length; i++) {
+                const v = (analyserData[i] - 128) / 128;
+                sum += v * v;
+            }
+            const rms = Math.sqrt(sum / analyserData.length);
+            // Smooth: blend previous frame with new reading
+            mouthLevel = mouthLevel * 0.3 + rms * 0.7;
+            openAmount = Math.min(1.0, mouthLevel * 3.5);
+        } else {
+            // Fallback: gentle open/close cycle (no audio available)
+            const phase = (now - speechStartedAt) / 180;
+            openAmount = 0.2 + 0.3 * (0.5 + 0.5 * Math.sin(phase));
+        }
+
+        // ---- Viseme selection ----
+        if (now >= speechPhonemeUntil) {
+            speechPhonemeUntil = now + 80 + Math.random() * 90;
+            speechPhonemeIndex += 1;
+        }
+
+        const viseme = chooseVisemeFromText(speechText);
+        setMouthViseme(viseme, openAmount);
+    }
+
+    // ============================================================
+    // NATURAL BLINK
+    // ============================================================
+
+    let blinkEnabled = false;
+    let blinkTimeout = null;
+    let blinkAnimating = false;
+
+    const blinkAliases = [
+        'blink', 'blinks', 'blink_v1', 'blink_v2',
+        'Blink', 'Blink_v1', 'Blink_v2'
+    ];
+
+    function resolveBlinkName(availableNames) {
+        for (const name of blinkAliases) {
+            if (availableNames.has(name)) return name;
+        }
+        // Case-insensitive fallback
+        const lowerMap = new Map();
+        for (const n of availableNames) {
+            lowerMap.set(String(n).toLowerCase(), n);
+        }
+        for (const name of blinkAliases) {
+            const found = lowerMap.get(name.toLowerCase());
+            if (found) return found;
+        }
+        return null;
+    }
+
+    function setBlink(value) {
+        const manager = currentVrm?.expressionManager;
+        if (!manager) return;
+
+        const name = resolveBlinkName(getExpressionNameSet());
+        if (name) {
+            manager.setValue(name, value);
+        }
+    }
+
+    function playBlink({ double = false } = {}) {
+
+        if (!blinkEnabled || blinkAnimating || !currentVrm) {
+            return;
+        }
+
+        blinkAnimating = true;
+
+        const duration = 120 + Math.random() * 80;
+        const start = performance.now();
+
+        function animateBlink(now) {
+
+            const t = Math.min(
+                (now - start) / duration,
+                1
+            );
+
+            let blinkValue;
+
+            if (t < 0.25) {
+                // Fast close.
+                blinkValue = t / 0.25;
+            } else {
+                // Slower, natural-looking open.
+                const k = (t - 0.25) / 0.75;
+                blinkValue = 1 - (k * k);
+            }
+
+            setBlink(blinkValue);
+
+            if (t < 1) {
+                requestAnimationFrame(animateBlink);
+            } else {
+
+                setBlink(0);
+
+                if (double) {
+
+                    setTimeout(() => {
+                        blinkAnimating = false;
+                        playBlink({ double: false });
+                    }, 80 + Math.random() * 60);
+
+                } else {
+
+                    blinkAnimating = false;
+
+                }
+
+            }
+
+        }
+
+        requestAnimationFrame(animateBlink);
+
+    }
+
+    function scheduleNextBlink() {
+
+        if (!blinkEnabled) {
+            return;
+        }
+
+        const interval =
+            2000 + Math.random() * 4000;
+
+        blinkTimeout = setTimeout(() => {
+
+            const doubleBlinkChance = Math.random() < 0.2;
+
+            playBlink({
+                double: doubleBlinkChance
+            });
+
+            scheduleNextBlink();
+
+        }, interval);
+
+    }
+
+    function startNaturalBlink() {
+
+        blinkEnabled = true;
+
+        if (blinkTimeout) {
+            clearTimeout(blinkTimeout);
+        }
+
+        blinkTimeout = null;
+        blinkAnimating = false;
+
+        // Start the first blink after a random delay instead of immediately.
+        scheduleNextBlink();
+
+    }
+
+    function stopNaturalBlink() {
+
+        blinkEnabled = false;
+
+        if (blinkTimeout) {
+            clearTimeout(blinkTimeout);
+            blinkTimeout = null;
+        }
+
+        blinkAnimating = false;
+        setBlink(0);
+
+    }
+
+
+    // ============================================================
+    // LOOK AT
+    // ============================================================
+
+    /*
+     * Programmatic look-at support.
+     *
+     * No mouse tracking.
+     * No look-at sliders.
+     */
+
+    function setLookAt(
+        yaw,
+        pitch
+    ) {
+
+        if (!currentVrm?.lookAt) {
+
+            return;
+
+        }
+
+
+        currentVrm.lookAt.yaw = yaw;
+
+        currentVrm.lookAt.pitch = pitch;
+
+    }
+
+
+    function resetLookAt() {
+
+        if (!currentVrm?.lookAt) {
+
+            return;
+
+        }
+
+
+        currentVrm.lookAt.reset();
+
+    }
+
+
+    // ============================================================
+    // POSE CONTROL
+    // ============================================================
+
+    /*
+     * Again, there is NO pose editing UI.
+     *
+     * These are optional programmatic functions that your
+     * AI behavior system can use.
+     */
+
+    function setBoneRotation(
+        boneName,
+        x,
+        y,
+        z
+    ) {
+
+        if (!currentVrm) {
+
+            return;
+
+        }
+
+
+        const bone =
+            currentVrm.humanoid.getNormalizedBoneNode(
+                boneName
+            );
+
+
+        if (!bone) {
+
+            console.warn(
+                `Bone not found: ${boneName}`
+            );
+
+            return;
+
+        }
+
+
+        if (x !== undefined) {
+
+            bone.rotation.x =
+                THREE.MathUtils.degToRad(x);
+
+        }
+
+
+        if (y !== undefined) {
+
+            bone.rotation.y =
+                THREE.MathUtils.degToRad(y);
+
+        }
+
+
+        if (z !== undefined) {
+
+            bone.rotation.z =
+                THREE.MathUtils.degToRad(z);
+
+        }
+
+    }
+
+
+    function resetPose() {
+
+        if (!currentVrm) {
+
+            return;
+
+        }
+
+
+        currentVrm.humanoid.resetNormalizedPose();
+
+        currentVrm.humanoid.resetRawPose();
+
+    }
+
+
+    // ============================================================
+    // MODEL ACCESS
+    // ============================================================
+
+    function getVRM() {
+
+        return currentVrm;
+
+    }
+
+
+    function getMixer() {
+
+        return currentMixer;
+
+    }
+
+
+    function getCurrentAction() {
+
+        return currentAction;
+
+    }
+
+
+    // ============================================================
+    // PUBLIC API
+    // ============================================================
+
+    /*
+     * This is the important part for your AI application.
+     *
+     * Your PySide application can communicate with this page
+     * and call these functions.
+     */
+
+    window.HistoriaVRM = {
+
+        // Model
+        getVRM,
+
+        getMixer,
+
+        // Animation
+        playVRMA,
+
+        stopAnimation,
+
+        pauseAnimation,
+
+        resumeAnimation,
+
+        // Expressions
+        setExpression,
+
+        resetExpressions,
+        startSpeech,
+        stopSpeech,
+        startNaturalBlink,
+        stopNaturalBlink,
+
+        // NEW: play audio in the browser for lip-sync
+        playAudioData: function (base64Data, sampleRate) {
+            decodeAndPlayBase64PCM(base64Data, sampleRate);
+        },
+
+        // Look-at
+        setLookAt,
+
+        resetLookAt,
+
+        // Pose
+        setBoneRotation,
+
+        resetPose,
+
+        // State
+        getCurrentAction
+
+    };
+
+
+    // ============================================================
+    // WINDOW RESIZE
+    // ============================================================
+
+    window.addEventListener(
+        'resize',
+        () => {
+
+            camera.aspect =
+                window.innerWidth /
+                window.innerHeight;
+
+            camera.updateProjectionMatrix();
+
+
+            renderer.setSize(
+                window.innerWidth,
+                window.innerHeight
+            );
+
+        }
+    );
+
+
+    // ============================================================
+    // ANIMATION LOOP
+    // ============================================================
+
+    const clock = new THREE.Clock();
+
+
+    function animate() {
+
+        requestAnimationFrame(
+            animate
+        );
+
+
+        const deltaTime =
+            clock.getDelta();
+
+
+        // --------------------------------------------------------
+        // Update animation mixer
+        // --------------------------------------------------------
+
+        if (currentMixer) {
+
+            currentMixer.update(
+                deltaTime
+            );
+
+        }
+
+
+        // --------------------------------------------------------
+        // Update VRM
+        // --------------------------------------------------------
+
+        if (currentVrm) {
+
+            currentVrm.update(
+                deltaTime
+            );
+
+            updateSpeech();
+
+        }
+
+
+        // --------------------------------------------------------
+        // Render
+        // --------------------------------------------------------
+
+        renderer.render(
+            scene,
+            camera
+        );
+
+    }
+
+
+    // ============================================================
+    // STARTUP / LOADING SCREEN
+    // ============================================================
+
+    const loadingScreen =
+        document.getElementById('loading-screen');
+
+    function showRenderer() {
+
+        renderer.domElement.style.visibility = 'visible';
+
+        if (!loadingScreen) {
+            return;
+        }
+
+        loadingScreen.classList.add('hidden');
+
+        setTimeout(() => {
+            loadingScreen.remove();
+        }, 400);
+
+    }
+
+    function hideRendererForLoading() {
+
+        renderer.domElement.style.visibility = 'hidden';
+
+        if (loadingScreen) {
+            loadingScreen.classList.remove('hidden');
+        }
+
+    }
+
+    async function runStartupSequence() {
+
+        // Keep the renderer completely hidden until every startup asset is ready.
+        hideRendererForLoading();
+
+        // Start the background load immediately.
+        const backgroundPromise = loadBackground();
+
+        // Load the VRM first because VRMA clips must be retargeted to it.
+        await loadVRM(VRM_MODEL_URL);
+
+        // Greeting and Idle are both fully loaded before the screen is revealed.
+        [
+            greetingAnimationClip,
+            idleAnimationClip
+        ] = await Promise.all([
+            loadVRMA(GREETING_VRMA_URL),
+            loadVRMA(IDLE_VRMA_URL),
+            backgroundPromise
+        ]).then((results) => [
+            results[0],
+            results[1]
+        ]);
+
+        // Initial expression state.
+        resetExpressions();
+        setExpression('happy', 0.65);
+        setExpression('neutral', 1.0);
+
+        // Show the finished scene only after everything above is ready.
+        showRenderer();
+
+        // Play Greeting once.
+        playAnimationClip(greetingAnimationClip, {
+            loop: false,
+            fadeDuration: 0
+        });
+
+        // Start natural blinking after the model becomes visible.
+        startNaturalBlink();
+
+        // After seven seconds, clear the greeting expression
+        // and transition into the looping idle animation.
+        if (greetingTimeout) {
+            clearTimeout(greetingTimeout);
+        }
+
+        greetingTimeout = setTimeout(() => {
+
+            resetExpressions();
+
+            if (idleAnimationClip) {
+                playAnimationClip(idleAnimationClip, {
+                    loop: true,
+                    fadeDuration: CROSSFADE_DURATION
+                });
+            }
+
+        }, 7000);
+
+        console.log(
+            'Historia renderer initialized. Greeting started.'
+        );
+
+    }
+
+
+    // ============================================================
+    // INITIALIZE
+    // ============================================================
+
+    async function initialize() {
+
+        try {
+
+            await runStartupSequence();
+
+        } catch (error) {
+
+            console.error(
+                'Failed to initialize Historia renderer:',
+                error
+            );
+
+            // Leave the loading screen visible if startup fails.
+            // This prevents a partially loaded model from appearing.
+
+        }
+
+    }
+
+
+    // Start rendering
+    animate();
+
+
+    // Load Historia automatically
+    initialize();
+
+</script>
+
+</body>
+</html>

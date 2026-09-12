@@ -23,31 +23,81 @@ MAX_TOOL_ROUNDS = 8
 
 
 # ──────────────────────────────────────────────────────────────
+# RECOVERY & CLEANUP HELPERS
+# ──────────────────────────────────────────────────────────────
+
+def _strip_tool_markup(text: str) -> str:
+    """
+    Removes any leftover <function=...> or </function> tags from text.
+    This ensures that if a tool call is malformed, the user never sees
+    the raw markup.
+    """
+    if not text:
+        return ""
+    # Remove <function=name> and </function> tags
+    text = re.sub(r"<function=\w+>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"</function>", "", text, flags=re.IGNORECASE)
+    # Also clean up common "broken" tokens often seen in leaks
+    text = text.replace(">", "").replace("<", "")
+    return text.strip()
+
+
+def _salvage_json_args(raw_args: str) -> dict | None:
+    """
+    Last-resort recovery for broken JSON arguments.
+    It tries to extract "key": "value" pairs even if the JSON is 
+    malformed or contains trailing garbage.
+    """
+    pairs: dict = {}
+    # Clean up common garbage characters first
+    clean_args = re.sub(r"[<|>|/|»|«]", "", raw_args)
+
+    # 1. Handle the specific case where the user has: {"query: "value"} 
+    # (Missing the closing quote for the key)
+    clean_args = re.sub(r'"(\w+)\s*:\s*"', r'"\1": "', clean_args)
+
+    # 2. Try to find standard "key": "value" patterns
+    for m in re.finditer(r'"(\w+)"\s*:\s*"((?:[^"\\]|\\.)*)"', clean_args):
+        key = m.group(1)
+        if key not in pairs:
+            pairs[key] = m.group(2)
+
+    # 3. Try to find "key": ["item1", "item2"] patterns
+    for m in re.finditer(r'"(\w+)"\s*:\s*\[([^\]]*)\]', clean_args):
+        items = [
+            i.strip().strip('"') 
+            for i in re.findall(r'"([^"]*)"', m.group(2))
+        ]
+        if items:
+            pairs[m.group(1)] = items
+
+    return pairs or None
+
+
+# ──────────────────────────────────────────────────────────────
 # TOOL CALL PARSING
 # ──────────────────────────────────────────────────────────────
 
 def _parse_text_tool_calls(content: str) -> list[dict] | None:
     """Extract tool calls from plain-text model output.
-
-    Returns list of dicts in OpenAI tool_calls format, or None.
+    Now includes aggressive salvage for malformed/broken JSON.
     """
     if not content:
         return None
 
-    # ── PATTERN 1 (highest priority): <function=name>{json}</function> ──
-    # This is the format we instruct the model to use.
+    # ── PATTERN 1 (Most common): <function=name>{json}</function> ──
     m = re.search(
-        r"<function=(\w+)>\s*(\{.*?\})\s*</function>",
+        r"<function=(\w+)>([\s\S]*?)(?:</function>|$)",
         content,
         re.DOTALL,
     )
     if m:
         name = m.group(1).strip()
         raw_args = m.group(2).strip()
-        logger.debug("  [parse] Pattern 1 matched: %s(%s)", name, raw_args[:80])
+        logger.debug("  [parse] Detected tool call: %s", name)
         return _build_call(name, raw_args)
 
-    # ── PATTERN 2: <name>{json}</name> (e.g. <web_search>{...}</web_search>) ──
+    # ── PATTERN 2: <name>{json}</name> ──
     m = re.search(
         r"<(\w+)>\s*(\{.*?\})\s*</\1>",
         content,
@@ -56,22 +106,9 @@ def _parse_text_tool_calls(content: str) -> list[dict] | None:
     if m:
         name = m.group(1).strip()
         raw_args = m.group(2).strip()
-        logger.debug("  [parse] Pattern 2 matched: %s(%s)", name, raw_args[:80])
         return _build_call(name, raw_args)
 
-    # ── PATTERN 3: <tool_call><name>...</invoke> or <tool_call><function=name>...</tool_call> ──
-    m = re.search(
-        r"<tool_call>\s*(?:<function=(\w+)>|<(\w+)>)\s*(.*?)\s*(?:</(?:function|\2)>)?\s*</tool_call>",
-        content,
-        re.DOTALL,
-    )
-    if m:
-        name = (m.group(1) or m.group(2)).strip()
-        raw_args = m.group(3).strip()
-        logger.debug("  [parse] Pattern 3 matched: %s(%s)", name, raw_args[:80])
-        return _build_call(name, raw_args)
-
-    # ── PATTERN 4: [tool_name] {json} ──
+    # ── PATTERN 3: [tool_name] {json} ──
     m = re.search(
         r"\[(?:tool:\s*)?(\w+)\]\s*(\{.*?\})",
         content,
@@ -80,54 +117,29 @@ def _parse_text_tool_calls(content: str) -> list[dict] | None:
     if m:
         name = m.group(1).strip()
         raw_args = m.group(2).strip()
-        logger.debug("  [parse] Pattern 4 matched: %s(%s)", name, raw_args[:80])
         return _build_call(name, raw_args)
-
-    # ── PATTERN 5: bare JSON that matches a known tool's params ──
-    stripped = content.strip()
-    if stripped.startswith("{") and stripped.endswith("}"):
-        try:
-            obj = json.loads(stripped)
-        except (json.JSONDecodeError, TypeError):
-            return None
-
-        if isinstance(obj, dict):
-            schema_keys: dict[str, str] = {}
-            for tool in get_tool_schemas():
-                func_name = tool["function"]["name"]
-                for pk in tool["function"]["parameters"].get("properties", {}):
-                    schema_keys[pk] = func_name
-
-            if obj.keys() and all(k in schema_keys for k in obj.keys()):
-                inferred = schema_keys[next(iter(obj))]
-                logger.debug("  [parse] Pattern 5 (inferred): %s", inferred)
-                return [{
-                    "id": "call_text_inferred",
-                    "type": "function",
-                    "function": {
-                        "name": inferred,
-                        "arguments": json.dumps(obj),
-                    },
-                }]
 
     return None
 
 
 def _build_call(name: str, raw_args: str) -> list[dict] | None:
     """Parse the raw args string into a valid tool-call dict."""
-    # Try direct JSON
     try:
-        json.loads(raw_args)
-        final_args = raw_args
+        clean_args = raw_args.strip()
+        last_brace = clean_args.rfind('}')
+        if last_brace != -1:
+            clean_args = clean_args[:last_brace+1]
+
+        json.loads(clean_args)
+        final_args = clean_args
     except (json.JSONDecodeError, TypeError):
-        # Fix common issues: single quotes → double, unquoted keys
-        fixed = raw_args.replace("'", '"')
-        fixed = re.sub(r"(\w+)\s*:", r'"\1":', fixed)
-        try:
-            json.loads(fixed)
-            final_args = fixed
-        except (json.JSONDecodeError, TypeError):
-            logger.warning("  [parse] Could not parse args as JSON: %r", raw_args[:200])
+        # Changed from warning to info so it doesn't look like an error
+        logger.info("  [parse] JSON malformed for %s, attempting salvage...", name)
+        salvaged = _salvage_json_args(raw_args)
+        if salvaged:
+            final_args = json.dumps(salvaged)
+        else:
+            logger.error("  [parse] Salvage failed for %s", name)
             return None
 
     return [{
@@ -146,11 +158,13 @@ def _build_call(name: str, raw_args: str) -> list[dict] | None:
 
 _SEARCH_PROMISE_PATTERNS = re.compile(
     r"(?:"
-    r"\bI(?:'ll| will)\s+(?:check|search|look\s+up|find|verify|fetch|read|grab|try)\b"
+    r"\bI(?:'ll| will| tried|'m having trouble)\s+(?:check|search|look\s+up|find|verify|fetch|read|grab|pull up|access)\b"
     r"|\blet\s+me\s+(?:check|search|look|find|verify|see|try)\b"
     r"|\brather\s+than\s+(?:guess|risk)\b"
     r"|\bhere'?s?\s+(?:a|the)\s+(?:clean|safe|official)\s+(?:search|link)\b"
     r"|\bto\s+(?:avoid|risk|prevent).*(?:wrong|stale|fake|incorrect)\b"
+    r"|\barchives\s+are\s+(?:acting|stubborn|failing)\b"
+    r"|\bresearch\s+is\s+(?:stubborn|failing|acting)\b"
     r")",
     re.IGNORECASE,
 )
@@ -168,11 +182,8 @@ class WebAgent:
         self.web = SafeWebTool()
         self.tools = get_tool_schemas()
 
-    def ask(self, user_message: str) -> str:
-        messages: list[dict] = [
-            {"role": "user", "content": user_message},
-        ]
-
+    def ask(self, messages: list[dict[str, str]]) -> str:
+        """Send messages to the LLM. Now accepts full history."""
         nudge_count = 0
 
         for round_num in range(MAX_TOOL_ROUNDS):
@@ -185,7 +196,6 @@ class WebAgent:
             content = assistant_msg.get("content") or ""
             tool_calls = assistant_msg.get("tool_calls")
 
-            # Log what we received (helps debug if it breaks again)
             logger.debug("  raw content: %r", content[:300])
             logger.debug("  structured tool_calls: %s", "YES" if tool_calls else "None")
 
@@ -199,20 +209,25 @@ class WebAgent:
             if not tool_calls and content:
                 if _SEARCH_PROMISE_PATTERNS.search(content):
                     nudge_count += 1
-                    logger.warning("  ⚠ Model promised to search (nudge %d/3).", nudge_count)
+                    logger.warning("  ⚠ Model avoiding tool usage (nudge %d/3).", nudge_count)
 
                     messages.append({"role": "assistant", "content": content})
 
                     if nudge_count >= 3:
-                        return content.strip()
+                        return _strip_tool_markup(content.strip())
 
+                    # Find the last user message to use for the nudge query
+                    last_user_msg = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+                    
                     messages.append({
                         "role": "user",
                         "content": (
-                            "WRONG. You did not call any tool. "
+                            "YOU ARE AVOIDING THE TOOL. Do not apologize or explain why you "
+                            "cannot find something. If you do not have a direct answer or link, "
+                            "you MUST use the web_search tool immediately. "
                             "Output EXACTLY this and nothing else:\n"
                             "<function=web_search>\n"
-                            f'{{"query": "{user_message[:100]}"}}\n'
+                            f"{json.dumps({'query': last_user_msg[:100]})}\n"
                             "</function>"
                         ),
                     })
@@ -220,7 +235,7 @@ class WebAgent:
 
             # ── No tool call → final answer ──
             if not tool_calls:
-                return content.strip()
+                return _strip_tool_markup(content.strip())
 
             # ── Execute tool call(s) ──
             messages.append(assistant_msg)
@@ -256,12 +271,10 @@ class WebAgent:
             "content": "Give your final answer now based on what you gathered.",
         })
         raw = self.client.chat_with_tools(messages, self.tools)
-        return (raw["choices"][0]["message"].get("content") or "").strip()
+        return _strip_tool_markup((raw["choices"][0]["message"].get("content") or "").strip())
 
-    def ask_stream(self, user_message: str):
-        messages: list[dict] = [
-            {"role": "user", "content": user_message},
-        ]
+    def ask_stream(self, messages: list[dict[str, str]]):
+        """Stream responses from the LLM. Now accepts full history."""
         nudge_count = 0
 
         for round_num in range(MAX_TOOL_ROUNDS):
@@ -279,18 +292,25 @@ class WebAgent:
                 if _SEARCH_PROMISE_PATTERNS.search(content):
                     nudge_count += 1
                     messages.append({"role": "assistant", "content": content})
+                    
+                    # Find the last user message to use for the nudge query
+                    last_user_msg = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+                    
                     messages.append({
                         "role": "user",
                         "content": (
-                            "WRONG. Output EXACTLY:\n"
+                            "YOU ARE AVOIDING THE TOOL. Do not apologize. "
+                            "Output EXACTLY:\n"
                             "<function=web_search>\n"
-                            f'{{"query": "{user_message[:100]}"}}\n'
+                            f"{json.dumps({'query': last_user_msg[:100]})}\n"
                             "</function>"
                         ),
                     })
                     continue
 
-                yield from content
+                cleaned_content = _strip_tool_markup(content)
+                for token in cleaned_content:
+                    yield token
                 return
 
             if not tool_calls:
@@ -321,4 +341,7 @@ class WebAgent:
 
         messages.append({"role": "user", "content": "Give your final answer now."})
         raw = self.client.chat_with_tools(messages, self.tools)
-        yield from (raw["choices"][0]["message"].get("content") or "")
+        final_content = raw["choices"][0]["message"].get("content") or ""
+        cleaned_final = _strip_tool_markup(final_content)
+        for token in cleaned_final:
+            yield token

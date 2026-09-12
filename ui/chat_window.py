@@ -12,6 +12,9 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QEvent,
+    QPoint,
+    QPropertyAnimation,
+    QEasingCurve,
     Qt,
     QThread,
     Signal,
@@ -23,6 +26,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -65,23 +69,20 @@ class ChatWorker(QThread):
     def __init__(
         self,
         agent: WebAgent,
-        user_message: str,
+        history: list[dict[str, str]], 
     ) -> None:
 
         super().__init__()
 
         self.agent = agent
-        self.user_message = user_message
+        self.history = history 
 
     def run(self) -> None:
 
         reply = ""
 
         try:
-            # ask_stream handles all tool-call rounds internally.
-            # It only yields tokens for the FINAL answer, so the
-            # user never sees raw <function=...> markup.
-            for token in self.agent.ask_stream(self.user_message):
+            for token in self.agent.ask_stream(self.history):
                 reply += token
                 self.token_received.emit(token)
 
@@ -182,15 +183,9 @@ class ChatWindow(QMainWindow):
         self.setWindowTitle("Historia-chan")
         self.resize(920, 680)
 
-        # ... existing audio state init ...
-
         self._pcm_chunks: list[bytes] = []
         self._audio_sent_to_browser: bool = False
         self._tts_sample_rate: int = 24000
-
-        # ====================================================
-        # WEB SERVER (unchanged)
-        # ====================================================
 
         self.viewer_directory = Path(__file__).resolve().parent.parent
 
@@ -200,12 +195,8 @@ class ChatWindow(QMainWindow):
             port=8000,
         )
 
-        # ====================================================
-        # CLIENTS — now we create a WebAgent (which wraps the client)
-        # ====================================================
-
-        self.agent = WebAgent()  # ← THIS is the key change
-        self.client = self.agent.client  # keep reference if needed elsewhere
+        self.agent = WebAgent()  
+        self.client = self.agent.client  
 
         self.tts = KokoroTTS()
 
@@ -220,18 +211,9 @@ class ChatWindow(QMainWindow):
         self.tts.speech_started.connect(self.start_viewer_speech)
         self.tts.speech_finished.connect(self.stop_viewer_speech)
 
-        # ====================================================
-        # CHAT HISTORY (kept for display, but WebAgent manages
-        # its own internal history per ask_stream call)
-        # ====================================================
-
         self.messages: list[ChatMessage] = [
             ChatMessage("system", "You are a helpful local assistant."),
         ]
-
-        # ====================================================
-        # WORKERS
-        # ====================================================
 
         self.worker: ChatWorker | None = None
 
@@ -243,10 +225,6 @@ class ChatWindow(QMainWindow):
             "Write a message..."
         )
 
-        # ====================================================
-        # NORMAL CHAT VIEW
-        # ====================================================
-
         self.chat_view = QTextEdit()
 
         self.chat_view.setReadOnly(
@@ -256,10 +234,6 @@ class ChatWindow(QMainWindow):
         self.chat_view.setObjectName(
             "chatView"
         )
-
-        # ====================================================
-        # NORMAL CHAT INPUT
-        # ====================================================
 
         self.input_box = QPlainTextEdit()
 
@@ -275,10 +249,6 @@ class ChatWindow(QMainWindow):
             self
         )
 
-        # ====================================================
-        # CHAT SEND BUTTON
-        # ====================================================
-
         self.send_button = QPushButton(
             "Send"
         )
@@ -286,10 +256,6 @@ class ChatWindow(QMainWindow):
         self.send_button.clicked.connect(
             self.send_message
         )
-
-        # ====================================================
-        # CHAT VOICE BUTTON
-        # ====================================================
 
         self.voice_button = QPushButton(
             "Voice"
@@ -299,10 +265,6 @@ class ChatWindow(QMainWindow):
             self.toggle_voice_capture
         )
 
-        # ====================================================
-        # RESET BUTTON
-        # ====================================================
-
         self.reset_button = QPushButton(
             "Reset Chat"
         )
@@ -311,9 +273,138 @@ class ChatWindow(QMainWindow):
             self.reset_chat
         )
 
-        # ====================================================
-        # TABS
-        # ====================================================
+        # ============================
+        # CHAT INSTRUCTIONS BUTTON + PANEL
+        # ============================
+
+        self.instructions_button = QPushButton(
+            "Chat Instructions"
+        )
+
+        self.instructions_button.setObjectName(
+            "instructionsButton"
+        )
+
+        self.instructions_button.setCheckable(
+            True
+        )
+
+        self.instructions_button.toggled.connect(
+            self.toggle_chat_instructions
+        )
+
+        self._instructions_open = False
+
+        self.instructions_panel = QWidget()
+
+        self.instructions_panel.setObjectName(
+            "instructionsPanel"
+        )
+
+        self.instructions_panel.setFixedSize(
+            300,
+            250,
+        )
+
+        panel_layout = QVBoxLayout(
+            self.instructions_panel
+        )
+
+        panel_layout.setContentsMargins(
+            12,
+            12,
+            12,
+            12,
+        )
+
+        panel_layout.setSpacing(
+            6
+        )
+
+        instructions_title = QLabel(
+            "Chat Instructions"
+        )
+
+        instructions_title.setObjectName(
+            "instructionsTitle"
+        )
+
+        panel_layout.addWidget(
+            instructions_title
+        )
+
+        instructions_hint = QLabel(
+            "Read before every message you send. Leave empty to ignore."
+        )
+
+        instructions_hint.setObjectName(
+            "instructionsHint"
+        )
+
+        instructions_hint.setWordWrap(
+            True
+        )
+
+        panel_layout.addWidget(
+            instructions_hint
+        )
+
+        self.instructions_edit = QPlainTextEdit()
+
+        self.instructions_edit.setObjectName(
+            "instructionsEdit"
+        )
+
+        self.instructions_edit.setPlaceholderText(
+            "Write session instructions here..."
+        )
+
+        panel_layout.addWidget(
+            self.instructions_edit,
+            1,
+        )
+
+        panel_button_row = QHBoxLayout()
+
+        panel_button_row.setSpacing(
+            6
+        )
+
+        self.instructions_clear_button = QPushButton(
+            "Clear"
+        )
+
+        self.instructions_clear_button.clicked.connect(
+            self.clear_chat_instructions
+        )
+
+        self.instructions_close_button = QPushButton(
+            "Close"
+        )
+
+        self.instructions_close_button.clicked.connect(
+            lambda: self.instructions_button.toggle()
+        )
+
+        panel_button_row.addStretch(
+            1
+        )
+
+        panel_button_row.addWidget(
+            self.instructions_clear_button
+        )
+
+        panel_button_row.addWidget(
+            self.instructions_close_button
+        )
+
+        panel_layout.addLayout(
+            panel_button_row
+        )
+
+        # ============================
+        # END CHAT INSTRUCTIONS SETUP
+        # ============================
 
         self.chat_tab_button = QPushButton(
             "Chat"
@@ -339,15 +430,7 @@ class ChatWindow(QMainWindow):
             lambda: self.switch_page(1)
         )
 
-        # ====================================================
-        # MAIN PAGE STACK
-        # ====================================================
-
         self.pages = QStackedWidget()
-
-        # ====================================================
-        # CHAT PAGE
-        # ====================================================
 
         self.chat_page = QWidget()
 
@@ -370,10 +453,6 @@ class ChatWindow(QMainWindow):
             self.chat_view,
             1,
         )
-
-        # ====================================================
-        # CHAT INPUT ROW
-        # ====================================================
 
         input_row = QHBoxLayout()
 
@@ -408,10 +487,6 @@ class ChatWindow(QMainWindow):
             input_row
         )
 
-        # ====================================================
-        # MODEL PAGE
-        # ====================================================
-
         self.model_page = QWidget()
 
         self.model_stack = QStackedLayout(
@@ -429,10 +504,6 @@ class ChatWindow(QMainWindow):
             QStackedLayout.StackingMode.StackAll
         )
 
-        # ====================================================
-        # 3D WEB VIEW
-        # ====================================================
-
         self.model_webview = QWebEngineView()
 
         self.model_webview.setObjectName(
@@ -448,10 +519,6 @@ class ChatWindow(QMainWindow):
                 "http://127.0.0.1:8000/ui/viewer.html"
             )
         )
-
-        # ====================================================
-        # TRANSPARENT OVERLAY
-        # ====================================================
 
         self.model_overlay = QWidget()
 
@@ -479,22 +546,19 @@ class ChatWindow(QMainWindow):
             1
         )
 
-        # ====================================================
-        # SMALLER GAME HUD
-        # ====================================================
-
         self.hud_panel = QWidget()
 
         self.hud_panel.setObjectName(
             "hudPanel"
         )
 
+        # --- REFINED HEIGHTS FOR COMPACTNESS ---
         self.hud_panel.setMaximumHeight(
-            190
+            350
         )
 
         self.hud_panel.setMinimumHeight(
-            150
+            220
         )
 
         hud_layout = QVBoxLayout(
@@ -512,10 +576,6 @@ class ChatWindow(QMainWindow):
             7
         )
 
-        # ====================================================
-        # DIALOGUE LOG
-        # ====================================================
-
         self.hud_log = QTextEdit()
 
         self.hud_log.setReadOnly(
@@ -526,22 +586,19 @@ class ChatWindow(QMainWindow):
             "hudLog"
         )
 
+        # --- REFINED LOG HEIGHT ---
         self.hud_log.setMinimumHeight(
-            65
+            120
         )
 
         self.hud_log.setMaximumHeight(
-            95
+            250
         )
 
         hud_layout.addWidget(
             self.hud_log,
             1,
         )
-
-        # ====================================================
-        # INPUT FRAME
-        # ====================================================
 
         self.hud_input_frame = QWidget()
 
@@ -564,18 +621,15 @@ class ChatWindow(QMainWindow):
             7
         )
 
-        # ====================================================
-        # SMALL INPUT
-        # ====================================================
-
         self.hud_input = QPlainTextEdit()
 
         self.hud_input.setPlaceholderText(
             "Write a message..."
         )
 
+        # --- REFINED INPUT HEIGHT (Approx 3 lines) ---
         self.hud_input.setFixedHeight(
-            42
+            63
         )
 
         self.hud_input.setObjectName(
@@ -590,10 +644,6 @@ class ChatWindow(QMainWindow):
             self.hud_input,
             1,
         )
-
-        # ====================================================
-        # HUD BUTTONS
-        # ====================================================
 
         hud_button_column = QVBoxLayout()
 
@@ -642,18 +692,10 @@ class ChatWindow(QMainWindow):
             0,
         )
 
-        # ====================================================
-        # ADD HUD
-        # ====================================================
-
         overlay_layout.addWidget(
             self.hud_panel,
             0,
         )
-
-        # ====================================================
-        # WEB VIEW + OVERLAY
-        # ====================================================
 
         self.model_stack.addWidget(
             self.model_webview
@@ -665,10 +707,6 @@ class ChatWindow(QMainWindow):
 
         self.model_overlay.raise_()
 
-        # ====================================================
-        # ADD PAGES
-        # ====================================================
-
         self.pages.addWidget(
             self.chat_page
         )
@@ -676,10 +714,6 @@ class ChatWindow(QMainWindow):
         self.pages.addWidget(
             self.model_page
         )
-
-        # ====================================================
-        # TOP BAR
-        # ====================================================
 
         top_bar = QHBoxLayout()
 
@@ -700,12 +734,12 @@ class ChatWindow(QMainWindow):
         )
 
         top_bar.addWidget(
-            self.reset_button
+            self.instructions_button
         )
 
-        # ====================================================
-        # MAIN LAYOUT
-        # ====================================================
+        top_bar.addWidget(
+            self.reset_button
+        )
 
         layout = QVBoxLayout()
 
@@ -731,6 +765,8 @@ class ChatWindow(QMainWindow):
 
         container = QWidget()
 
+        self.central_container = container
+
         container.setLayout(
             layout
         )
@@ -738,10 +774,6 @@ class ChatWindow(QMainWindow):
         self.setCentralWidget(
             container
         )
-
-        # ====================================================
-        # STYLE
-        # ====================================================
 
         self.setStyleSheet(
             """
@@ -788,19 +820,18 @@ class ChatWindow(QMainWindow):
             QWebEngineView#modelWebView { border: none; background: transparent; }
             QWidget#modelOverlay { background: transparent; }
 
-            /* SMALLER GAME HUD */
+            /* GLASSMORPHISM HUD PANEL - DARKER TONE FOR READABILITY */
             QWidget#hudPanel {
-                background: rgba(7, 9, 14, 242);
-                border: 1px solid rgba(255, 255, 255, 65);
-                border-radius: 14px;
+                background: rgba(10, 12, 18, 190);
+                border: 1px solid rgba(255, 255, 255, 35);
+                border-radius: 20px;
             }
 
             /* DIALOGUE LOG */
             QTextEdit#hudLog {
-                background: rgba(5, 7, 11, 238);
+                background: transparent;
                 color: #ffffff;
-                border: 1px solid rgba(255, 255, 255, 35);
-                border-radius: 9px;
+                border: none;
                 padding: 9px;
                 font-size: 14px;
                 selection-background-color: rgba(184, 255, 245, 80);
@@ -808,9 +839,9 @@ class ChatWindow(QMainWindow):
 
             /* INPUT FRAME */
             QWidget#hudInputFrame {
-                background: rgba(4, 6, 10, 245);
-                border: 1px solid rgba(255, 255, 255, 50);
-                border-radius: 9px;
+                background: rgba(25, 30, 40, 240);
+                border: 1px solid rgba(255, 255, 255, 40);
+                border-radius: 12px;
             }
 
             /* SMALL INPUT */
@@ -826,7 +857,7 @@ class ChatWindow(QMainWindow):
 
             /* HUD BUTTONS */
             QPushButton#hudVoiceButton, QPushButton#hudSendButton {
-                background: rgba(25, 28, 37, 250);
+                background: rgba(45, 50, 60, 255);
                 color: #ffffff;
                 border: 1px solid rgba(255, 255, 255, 80);
                 border-radius: 7px;
@@ -836,7 +867,7 @@ class ChatWindow(QMainWindow):
                 font-weight: 600;
             }
             QPushButton#hudVoiceButton:hover, QPushButton#hudSendButton:hover {
-                background: rgba(48, 52, 64, 255);
+                background: rgba(60, 65, 75, 255);
                 border: 1px solid rgba(184, 255, 245, 150);
                 color: #eafffc;
             }
@@ -855,7 +886,66 @@ class ChatWindow(QMainWindow):
             QScrollBar::handle:vertical { background: rgba(184, 255, 245, 100); border-radius: 3px; min-height: 25px; }
             QScrollBar::handle:vertical:hover { background: rgba(184, 255, 245, 160); }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+
+            /* CHAT INSTRUCTIONS BUTTON */
+            QPushButton#instructionsButton:checked {
+                background: #282c36;
+                border: 1px solid #b8fff5;
+                color: #eafffc;
+            }
+
+            /* CHAT INSTRUCTIONS PANEL */
+            QWidget#instructionsPanel {
+                background: #1b1e26;
+                border: 1px solid #383d49;
+                border-radius: 12px;
+            }
+            QLabel#instructionsTitle {
+                background: transparent;
+                font-size: 14px;
+                font-weight: 700;
+                color: #ffffff;
+            }
+            QLabel#instructionsHint {
+                background: transparent;
+                font-size: 11px;
+                color: #858b99;
+            }
+            QPlainTextEdit#instructionsEdit {
+                background: #17191f;
+                color: #eeeeee;
+                border: 1px solid #30343d;
+                border-radius: 8px;
+                padding: 8px;
+                font-size: 12px;
+            }
             """
+        )
+
+        self.instructions_panel.setParent(
+            container
+        )
+
+        self._instructions_anim = QPropertyAnimation(
+            self.instructions_panel,
+            b"pos",
+            self,
+        )
+
+        self._instructions_anim.setDuration(
+            220
+        )
+
+        self._instructions_anim.setEasingCurve(
+            QEasingCurve.Type.OutCubic
+        )
+
+        self._instructions_anim.finished.connect(
+            self._on_instructions_slide_finished
+        )
+
+        self._place_instructions_panel(
+            closed=True
         )
 
         self.switch_page(0)
@@ -955,7 +1045,7 @@ class ChatWindow(QMainWindow):
         self,
         obj,
         event,
-    ) -> bool:
+        ) -> bool:
 
         if (
             obj is self.input_box
@@ -1115,6 +1205,116 @@ class ChatWindow(QMainWindow):
         self.chat_view.clear()
 
         self.hud_log.clear()
+
+    # ========================================================
+    # CHAT INSTRUCTIONS
+    # ========================================================
+
+    def toggle_chat_instructions(
+        self,
+    ) -> None:
+
+        self._instructions_open = (
+            self.instructions_button.isChecked()
+        )
+
+        if self._instructions_open:
+
+            if not self.instructions_panel.isVisible():
+
+                self._place_instructions_panel(
+                    closed=True
+                )
+
+                self.instructions_panel.show()
+
+            self.instructions_panel.raise_()
+
+            self._slide_instructions_panel(
+                to_closed=False
+            )
+
+        else:
+
+            self._slide_instructions_panel(
+                to_closed=True
+            )
+
+    def _place_instructions_panel(
+        self,
+        closed: bool = False,
+    ) -> None:
+
+        open_x = (
+            self.reset_button.x()
+            - self.instructions_panel.width()
+            + self.reset_button.width()
+        )
+
+        open_y = (
+            self.reset_button.y()
+            + self.reset_button.height()
+            + 8
+        )
+
+        if closed:
+
+            self.instructions_panel.move(
+                self.central_container.width() + 20,
+                open_y,
+            )
+
+        else:
+
+            self.instructions_panel.move(
+                open_x,
+                open_y,
+            )
+
+    def _slide_instructions_panel(
+        self,
+        to_closed: bool,
+    ) -> None:
+
+        if to_closed:
+            target_x = self.central_container.width() + 20
+        else:
+            target_x = (
+                self.reset_button.x()
+                - self.instructions_panel.width()
+                + self.reset_button.width()
+            )
+
+        target_y = (
+            self.reset_button.y()
+            + self.reset_button.height()
+            + 8
+        )
+
+        self._instructions_anim.stop()
+
+        self._instructions_anim.setStartValue(
+            self.instructions_panel.pos()
+        )
+
+        self._instructions_anim.setEndValue(
+            QPoint(target_x, target_y)
+        )
+
+        self._instructions_anim.start()
+
+    def _on_instructions_slide_finished(
+        self,
+    ) -> None:
+
+        if not self._instructions_open:
+            self.instructions_panel.hide()
+
+    def clear_chat_instructions(
+        self,
+    ) -> None:
+
+        self.instructions_edit.clear()
 
     # ========================================================
     # VOICE
@@ -1361,6 +1561,7 @@ class ChatWindow(QMainWindow):
     ) -> None:
 
         try:
+
             self.model_webview.page().runJavaScript(
                 javascript
             )
@@ -1444,9 +1645,9 @@ class ChatWindow(QMainWindow):
             f"Text-to-speech failed: {message}"
         )
 
-    # ========================================================
+    # ============================================================================
     # SEND MESSAGE
-    # ========================================================
+    # ============================================================================
 
     def send_message(self) -> None:
 
@@ -1480,10 +1681,29 @@ class ChatWindow(QMainWindow):
         self.hud_voice_button.setEnabled(False)
         self.reset_button.setEnabled(False)
 
-        # ← KEY CHANGE: pass the agent and just the user's message
+        history_dicts = [
+            {"role": m.role, "content": m.content} 
+            for m in self.messages
+        ]
+
+        instruction = (
+            self.instructions_edit
+            .toPlainText()
+            .strip()
+        )
+
+        if instruction:
+            history_dicts.insert(
+                1,
+                {
+                    "role": "system",
+                    "content": instruction,
+                },
+            )
+
         self.worker = ChatWorker(
             self.agent,
-            text,
+            history_dicts,
         )
 
         self.worker.token_received.connect(self.handle_token)
@@ -1563,6 +1783,28 @@ class ChatWindow(QMainWindow):
         self.restore_buttons()
 
         self.worker = None
+
+    # ========================================================
+    # RESIZE
+    # ========================================================
+
+    def resizeEvent(
+        self,
+        event,
+    ) -> None:
+
+        super().resizeEvent(
+            event
+        )
+
+        if (
+            self._instructions_anim.state()
+            == QPropertyAnimation.State.Stopped
+        ):
+
+            self._place_instructions_panel(
+                closed=not self._instructions_open
+            )
 
     # ========================================================
     # CLOSE

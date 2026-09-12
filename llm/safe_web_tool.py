@@ -42,6 +42,7 @@ import re
 import socket
 import base64
 import binascii
+import json
 from dataclasses import dataclass, field
 from html import unescape
 from typing import Optional
@@ -129,7 +130,22 @@ def _decode_bing_url(href: str) -> str:
     except (binascii.Error, UnicodeDecodeError):
         return href  # couldn't decode, return original
 
+def _clean_query(query: str) -> str:
+    """Normalise a raw query before sending it to a search engine.
 
+    LLMs (and users) often pass titles full of punctuation such as
+    "Mili - world.execute(me);".  In most search engines the hyphen is an
+    exclusion operator and other symbols confuse the parser, so we reduce
+    the query to plain keywords: letters, digits, dots, apostrophes,
+    ampersands, slashes and single spaces.  Everything else becomes a space.
+    """
+    out: list[str] = []
+    for ch in query:
+        if ch.isalnum() or ch in " .&/'":
+            out.append(ch)
+        else:
+            out.append(" ")
+    return re.sub(r"\s+", " ", "".join(out)).strip()
 
 # ──────────────────────────────────────────────
 #  Data classes
@@ -194,12 +210,13 @@ class SafeWebTool:
 
         Returns a list of SearchResult (title, url, snippet).
         """
-        if not query or not query.strip():
+        query = _clean_query(query)
+        if not query:
             return []
 
         url = "https://www.bing.com/search"
         try:
-            resp = self._safe_get(url, params={"q": query.strip(), "count": str(MAX_RESULTS)})
+            resp = self._safe_get(url, params={"q": query, "count": str(MAX_RESULTS)})
             if resp is None:
                 return []
             soup = BeautifulSoup(resp.text, "html.parser")
@@ -228,6 +245,74 @@ class SafeWebTool:
             if len(results) >= MAX_RESULTS:
                 break
 
+        return results
+
+    # ── search videos on YouTube (no API key) ──
+
+    def search_videos(self, query: str) -> Optional[list[SearchResult]]:
+        """Search YouTube for videos via its public results page.
+
+        Parses the ``ytInitialData`` JSON embedded in the initial HTML, so
+        no JavaScript or API key is required.  Returns a list of
+        SearchResult (url = watch URL, snippet = "Channel | Length"),
+        an empty list when there are simply no matches, or None when the
+        fetch itself failed (network error / bot check).
+        """
+        query = _clean_query(query)
+        if not query:
+            return []
+
+        try:
+            resp = self._safe_get(
+                "https://www.youtube.com/results",
+                params={"search_query": query},
+            )
+        except Exception as exc:
+            logger.warning("Video search failed: %s", exc)
+            return None
+        if resp is None:
+            return None
+
+        m = re.search(r"var ytInitialData = (\{.*?\});</script>", resp.text, re.S)
+        if not m:
+            logger.warning("No ytInitialData in YouTube response for %r", query)
+            return []
+        try:
+            data = json.loads(m.group(1))
+        except json.JSONDecodeError as exc:
+            logger.warning("Bad ytInitialData JSON: %s", exc)
+            return []
+
+        results: list[SearchResult] = []
+        seen: set[str] = set()
+
+        def walk(node) -> None:
+            if len(results) >= MAX_RESULTS:
+                return
+            if isinstance(node, dict):
+                video = node.get("videoRenderer")
+                if isinstance(video, dict):
+                    vid = video.get("videoId", "")
+                    if vid and vid not in seen:
+                        seen.add(vid)
+                        title_runs = video.get("title", {}).get("runs", [])
+                        title = "".join(r.get("text", "") for r in title_runs).strip()
+                        chan_runs = video.get("longBylineText", {}).get("runs", [])
+                        channel = chan_runs[0].get("text", "").strip() if chan_runs else ""
+                        length = video.get("lengthText", {}).get("simpleText", "")
+                        results.append(SearchResult(
+                            title=title or f"youtube.com/watch?v={vid}",
+                            url=f"https://www.youtube.com/watch?v={vid}",
+                            snippet=" | ".join(x for x in (channel, length) if x),
+                            rank=len(results) + 1,
+                        ))
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        walk(data)
         return results
 
     # ── read a single page ────────────────────
@@ -546,13 +631,28 @@ def get_tool_schemas() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the internet. Returns titles, URLs and snippets.",
+                "description": (
+                    "Search the general web. Returns titles, URLs and snippets. "
+                    "For songs or videos use web_search_videos instead. "
+                    "Keep queries short: 2-6 keywords, no punctuation."
+                ),
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "web_search_videos",
+                "description": (
+                    "Search YouTube for videos. USE THIS (not web_search) whenever the user "
+                    "asks for a song, music video, clip, or any YouTube video. "
+                    "Keep the query short: 2-5 keywords, e.g. 'Mili world.execute'."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "The search query.",
+                            "description": "Short video search query (2-5 keywords).",
                         },
                     },
                     "required": ["query"],
@@ -675,6 +775,18 @@ def dispatch(web: SafeWebTool, tool_name: str, arguments: dict) -> str:
 
     if tool_name == "web_compare":
         return web.compare(arguments["urls"], arguments["topic"])
+
+    if tool_name == "web_search_videos":
+        results = web.search_videos(arguments.get("query", ""))
+        if results is None:
+            return ("Video search failed to reach YouTube (network error or bot check). "
+                    "Try again, or fall back to web_search with the query plus 'youtube'.")
+        if not results:
+            return "No video results found. Try a shorter, keyword-only query."
+        lines = []
+        for r in results:
+            lines.append(f"[{r.rank}] {r.title}\n    {r.url}\n    {r.snippet}\n")
+        return "\n".join(lines)
 
     return f"Unknown tool: {tool_name}"
 

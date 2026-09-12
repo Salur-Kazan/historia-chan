@@ -59,6 +59,9 @@ Available tools:
 5. web_compare — Fetch multiple pages for comparison.
    Parameters: {"urls": ["https://a.com", "https://b.com"], "topic": "comparison topic"}
 
+6. web_search_videos — Search YouTube for a song or video.
+   Parameters: {"query": "Mili world.execute"}
+
 RULES:
 - If you do NOT know an answer, you MUST call web_search. Do not guess.
 - Do NOT say "I'll search", "Let me check", "Rather than guess I'll verify".
@@ -67,6 +70,11 @@ RULES:
 - After you receive the tool result (it will appear as a new message), then answer the user naturally.
 - You may call multiple tools across multiple turns.
 - NEVER invent URLs or links. If you don't have them, search first.
+- For songs, music videos or any YouTube request, use web_search_videos, NOT web_search.
+- Search queries must be SHORT keyword lists (2-6 words): no full sentences, no punctuation.
+  "Mili - world.execute(me);" becomes "Mili world.execute".
+- If a search returns nothing useful, rephrase with different keywords and search again
+  before giving up.
 
 EXAMPLE:
 User: "What's the capital of France?"

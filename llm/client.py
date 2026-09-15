@@ -22,7 +22,7 @@ class LlamaCppConfig:
         "local-model",
     )
 
-    timeout: float = 120.0
+    timeout: float = 240.0
 
 
 # ──────────────────────────────────────────────────
@@ -91,24 +91,42 @@ You: <function=web_search>
 
 class LlamaCppClient:
 
-    AVATAR_FILES = (
-        "01-identity.txt",
-        "02-personality.txt",
-        "03-relationship.txt",
-        "04-advisor_role.txt",
-        "05-behavior.txt",
-        "06-emotional_behavior.txt",
-        "07-speech.txt",
-        "08-overall.txt",
-        "09-tool_guideline.txt"
-    )
+    #: Folder (inside ``avatar/``) used when no character folder is
+    #: explicitly selected by the user.
+    DEFAULT_CHARACTER_DIRNAME = "historia"
+
+    #: Markers that identify the tool-guideline file. The guideline is
+    #: loaded once from the avatar root for every character, so it is
+    #: skipped while scanning a character folder.
+    TOOL_GUIDELINE_MARKER = "toolguideline"
 
     def __init__(
         self,
         config: LlamaCppConfig | None = None,
+        character_dir: str | Path | None = None,
     ) -> None:
         self.config = config or LlamaCppConfig()
         self.avatar_dir = Path(__file__).resolve().parent.parent / "avatar"
+        self.character_dir: str | Path | None = character_dir
+
+    # ========================================================
+    # CHARACTER FOLDER
+    # ========================================================
+
+    @property
+    def active_character_dir(self) -> Path:
+        """The character folder the client is currently using.
+
+        Falls back to ``avatar/historia`` when no folder has been
+        selected.
+        """
+        if self.character_dir is None:
+            return self.avatar_dir / self.DEFAULT_CHARACTER_DIRNAME
+        return Path(self.character_dir)
+
+    @property
+    def using_default_character(self) -> bool:
+        return self.character_dir is None
 
     # ========================================================
     # STRIP THINKING / REASONING FROM MODEL OUTPUT
@@ -148,27 +166,104 @@ class LlamaCppClient:
     # AVATAR / CHARACTER PROMPT
     # ========================================================
 
-    def load_avatar_prompt(self) -> str:
-        """Load and combine Historia's character definition files."""
+    @staticmethod
+    def _is_tool_guideline(path: Path) -> bool:
+        """True if the file is the shared tool-guideline file.
+
+        The guideline is loaded separately (once) from the avatar root
+        for every character, so it must be skipped while scanning a
+        character folder.
+        """
+        return LlamaCppClient.TOOL_GUIDELINE_MARKER in path.name.lower()
+
+    def _read_character_folder(self, folder: Path) -> list[str]:
+        """Read every text file in a character folder (sorted by name).
+
+        Skips sub-folders and the shared tool-guideline file.
+
+        Raises a ``FileNotFoundError`` / ``RuntimeError`` with a clear,
+        user-facing message when the folder is missing or a file cannot
+        be read.
+        """
+        if not folder.is_dir():
+            raise FileNotFoundError(
+                f"Character folder not found: {folder}"
+            )
+
+        try:
+            entries = sorted(
+                folder.iterdir(),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                f"Could not open the character folder {folder}: {exc}"
+            ) from exc
+
         sections: list[str] = []
 
-        for filename in self.AVATAR_FILES:
-            path = self.avatar_dir / filename
-
+        for path in entries:
             if not path.is_file():
-                raise FileNotFoundError(
-                    f"Historia avatar file not found: {path}"
-                )
+                continue
+            if self._is_tool_guideline(path):
+                continue
 
-            content = path.read_text(encoding="utf-8").strip()
+            try:
+                content = path.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError) as exc:
+                raise RuntimeError(
+                    f"Could not read the character file "
+                    f"{path.name} in {folder}: {exc}"
+                ) from exc
 
             if content:
                 sections.append(content)
 
+        return sections
+
+    def _read_tool_guideline(self) -> str | None:
+        """Return the shared tool-guideline text, if one exists in the
+        avatar root. The guideline is optional, so a missing file is not
+        an error."""
+        try:
+            entries = sorted(
+                self.avatar_dir.iterdir(),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            return None
+
+        for path in entries:
+            if path.is_file() and self._is_tool_guideline(path):
+                try:
+                    content = path.read_text(encoding="utf-8").strip()
+                except (OSError, UnicodeDecodeError):
+                    return None
+                if content:
+                    return content
+
+        return None
+
+    def load_avatar_prompt(self) -> str:
+        """Load and combine the active character's definition files.
+
+        The character files come from the selected character folder
+        (default: ``avatar/historia``). The shared tool-guideline file
+        is loaded once from the avatar root and appended for every
+        character.
+        """
+        folder = self.active_character_dir
+        sections = self._read_character_folder(folder)
+
         if not sections:
             raise RuntimeError(
-                f"No Historia avatar instructions were loaded from {self.avatar_dir}"
+                f"No character prompt files were found in "
+                f"{folder}"
             )
+
+        guideline = self._read_tool_guideline()
+        if guideline:
+            sections.append(guideline)
 
         return "\n\n".join(sections)
 
@@ -177,7 +272,7 @@ class LlamaCppClient:
         messages: Iterable[dict[str, str]],
         include_tools: bool = False,
     ) -> list[dict[str, str]]:
-        """Add Historia's character definition to the system prompt."""
+        """Add the active character's definition to the system prompt."""
         original_messages = list(messages)
         avatar_prompt = self.load_avatar_prompt()
 

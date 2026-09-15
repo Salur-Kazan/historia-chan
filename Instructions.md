@@ -1,16 +1,12 @@
 Historia-chan is an app that connects llm to other things like voice chat.
-This folders are currently not used:
-- vision
-- tools
-- config
 Folder Structure:
 - ui folder is for ui codes
 - llm folder is for llm codes
 - speech folder is for text-to-speech and speech-to-text
 - avatar folder is for character's characteristic
-- vision folder is for reading things in screen
+- vision folder is for reading things in screen (screenshot -> multimodal model pipeline)
 - memory folder is for character's memory databases
-- tools folder is for scripts for later time
+- tools folder is for scripts for later time (input_read.py reads clipboard screenshots even when the app is not focused)
 - assets folder is for graphical things and where models and animations are
 - config folder is for options for the app
 Main things used:

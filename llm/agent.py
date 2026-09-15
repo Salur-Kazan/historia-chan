@@ -42,6 +42,29 @@ def _strip_tool_markup(text: str) -> str:
     return text.strip()
 
 
+def _message_content_text(content) -> str:
+    """
+    Extract plain text from a message content value.
+
+    Content is normally a plain string, but a multimodal message
+    (see vision/vision.py) uses a list of parts like
+    [{"type": "text", "text": ...}, {"type": "image_url", ...}].
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return " ".join(parts)
+    return str(content)
+
+
 def _salvage_json_args(raw_args: str) -> dict | None:
     """
     Last-resort recovery for broken JSON arguments.
@@ -217,7 +240,14 @@ class WebAgent:
                         return _strip_tool_markup(content.strip())
 
                     # Find the last user message to use for the nudge query
-                    last_user_msg = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+                    last_user_msg = next(
+                        (
+                            _message_content_text(m.get("content"))
+                            for m in reversed(messages)
+                            if m["role"] == "user"
+                        ),
+                        "",
+                    )
                     
                     messages.append({
                         "role": "user",
@@ -294,7 +324,14 @@ class WebAgent:
                     messages.append({"role": "assistant", "content": content})
                     
                     # Find the last user message to use for the nudge query
-                    last_user_msg = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+                    last_user_msg = next(
+                        (
+                            _message_content_text(m.get("content"))
+                            for m in reversed(messages)
+                            if m["role"] == "user"
+                        ),
+                        "",
+                    )
                     
                     messages.append({
                         "role": "user",

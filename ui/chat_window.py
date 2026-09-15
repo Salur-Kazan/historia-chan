@@ -4,8 +4,11 @@ import base64
 import functools
 import http.server
 import json
+import shutil
 import socketserver
 import threading
+import urllib.parse
+import uuid
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,33 +20,55 @@ from PySide6.QtCore import (
     QEasingCurve,
     Qt,
     QThread,
+    QTimer,
     Signal,
     QUrl,
 )
 
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import (
+    QImage,
+    QPixmap,
+    QTextCursor,
+    QTextDocument,
+)
 
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QHBoxLayout,
+    QFileDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSpinBox,
     QStackedLayout,
     QStackedWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QCheckBox,
+    QTabWidget,
 )
 
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from llm.client import LlamaCppClient
 from llm.agent import WebAgent
+from llm.safe_web_tool import SEARCH_PROVIDERS, get_available_search_providers
 from speech.stt import SpeechRecognitionWorker
 from speech.tts import KokoroTTS
+from vision.vision import (
+    AUTO_SCREENSHOT_PROMPT,
+    DIRECT_SCREENSHOT_PROMPT,
+    PASTED_IMAGE_FALLBACK_PROMPT,
+    VisionService,
+    prepare_image,
+)
+from vision.bridge import ScreenshotWatcherBridge
+from tools.input_read import grab_full_screen, read_clipboard_image
 
 
 # ============================================================
@@ -196,7 +221,106 @@ class ChatWindow(QMainWindow):
         )
 
         self.agent = WebAgent()  
-        self.client = self.agent.client  
+
+        self.config_dir = Path(__file__).resolve().parent.parent / "config"
+        self.config_dir.mkdir(exist_ok=True)
+
+        self.system_options_file = self.config_dir / "system_options.json"
+        self.character_customization_file = self.config_dir / "character_customization.json"
+
+        # Default settings
+        self.system_options = {
+            "tts_enabled": True,
+            "web_search_api_enabled": False,
+            "web_search_provider": "tavily",
+            "web_search_api_key": "",
+            "vision_enabled": True,
+            "vision_hotkey": "insert",
+            "vision_clipboard_polling": False,
+            # Vision Options tab (see the tab itself for the meaning of
+            # each option). Defaults keep the old behaviour: hotkey
+            # captures are sent straight to the model.
+            "vision_direct_on_hotkey": True,
+            "vision_paste_in_chat": True,
+            "vision_auto_after_generation": False,
+            "vision_auto_delay_seconds": 2,
+        }
+        self.character_customization = {}
+
+        # Load existing system options
+        if self.system_options_file.exists():
+            try:
+                with open(self.system_options_file, 'r') as f:
+                    self.system_options.update(json.load(f))
+            except Exception as e:
+                print(f"Error loading system options: {e}")
+
+        # Migrate legacy Google-search options (removed when the search
+        # backend moved to pluggable providers, e.g. Tavily).  The old
+        # API key / CX are discarded (they belong to a different service);
+        # the "enabled" flag is carried over so the checkbox keeps its
+        # previous state and the user only has to paste a new key.
+        legacy_enabled = self.system_options.pop("google_api_enabled", None)
+        self.system_options.pop("google_api_key", None)
+        self.system_options.pop("google_cx", None)
+        if (
+            "web_search_api_enabled" not in self.system_options
+            and legacy_enabled is not None
+        ):
+            self.system_options["web_search_api_enabled"] = bool(legacy_enabled)
+
+        # Load existing character customization
+        if self.character_customization_file.exists():
+            try:
+                with open(self.character_customization_file, 'r') as f:
+                    self.character_customization.update(json.load(f))
+            except Exception as e:
+                print(f"Error loading character customization: {e}")
+
+        # --- Character / VRM model customization paths ---
+        self.project_root = self.viewer_directory
+        self.avatar_root = self.project_root / "avatar"
+        self.vrm_directory = self.project_root / "assets" / "vrm"
+        self.default_vrm_model = "assets/vrm/Historia.vrm"
+
+        # Resolve the saved selections (default: historia folder and
+        # assets/vrm/Historia.vrm when nothing is saved).
+        self._vrm_default_fallback = False
+        self.selected_character_dir = self._load_selected_character_dir()
+        self.selected_vrm_model = self._load_selected_vrm_model()
+
+        self.client = self.agent.client
+
+        # Push the selected character folder into the LLM client.
+        # None keeps the client default (avatar/historia).
+        self.client.character_dir = self.selected_character_dir
+
+        self.apply_web_search_options()
+
+        # --- Screenshot vision (reads captured images even when this
+        # window is not focused; see tools/input_read.py) ---
+        self.vision_service = VisionService(self.agent)
+        self.screenshot_bridge = ScreenshotWatcherBridge()
+        self.screenshot_bridge.image_ready.connect(
+            self.handle_screenshot_ready
+        )
+        self.screenshot_bridge.watcher_error.connect(
+            self.handle_screenshot_error
+        )
+        self._pending_screenshot = None
+
+        # Image staged above the chat input by a Ctrl + V paste
+        # (option 2): the user can send it as-is or with a message.
+        self._staged_image = None
+        self._staged_source = ""
+
+        # One-shot timer for the automatic full-screen screenshot that
+        # fires a couple of seconds after every reply (option 3).
+        self._auto_vision_timer = QTimer(self)
+        self._auto_vision_timer.setSingleShot(True)
+        self._auto_vision_timer.timeout.connect(self._fire_auto_screenshot)
+
+        self.apply_vision_options()
 
         self.tts = KokoroTTS()
 
@@ -255,6 +379,19 @@ class ChatWindow(QMainWindow):
 
         self.send_button.clicked.connect(
             self.send_message
+        )
+
+        self.screenshot_button = QPushButton(
+            "Screenshot"
+        )
+
+        self.screenshot_button.setToolTip(
+            "Send the image currently on the clipboard (e.g. a "
+            "Lightshot capture) to Historia."
+        )
+
+        self.screenshot_button.clicked.connect(
+            self.manual_screenshot_send
         )
 
         self.voice_button = QPushButton(
@@ -406,29 +543,17 @@ class ChatWindow(QMainWindow):
         # END CHAT INSTRUCTIONS SETUP
         # ============================
 
-        self.chat_tab_button = QPushButton(
-            "Chat"
-        )
+        self.chat_tab_button = QPushButton("Chat")
+        self.model_tab_button = QPushButton("Model")
+        self.options_tab_button = QPushButton("Options")
 
-        self.model_tab_button = QPushButton(
-            "Model"
-        )
+        self.chat_tab_button.setObjectName("tabButton")
+        self.model_tab_button.setObjectName("tabButton")
+        self.options_tab_button.setObjectName("tabButton")
 
-        self.chat_tab_button.setObjectName(
-            "tabButton"
-        )
-
-        self.model_tab_button.setObjectName(
-            "tabButton"
-        )
-
-        self.chat_tab_button.clicked.connect(
-            lambda: self.switch_page(0)
-        )
-
-        self.model_tab_button.clicked.connect(
-            lambda: self.switch_page(1)
-        )
+        self.chat_tab_button.clicked.connect(lambda: self.switch_page(0))
+        self.model_tab_button.clicked.connect(lambda: self.switch_page(1))
+        self.options_tab_button.clicked.connect(lambda: self.switch_page(2))
 
         self.pages = QStackedWidget()
 
@@ -454,6 +579,40 @@ class ChatWindow(QMainWindow):
             1,
         )
 
+        # --- Staged image preview (Ctrl + V paste, option 2) ---
+        # Shown when an image is waiting above the input; the user can
+        # send it as-is or write a message and send both together.
+        self.image_preview_frame = QWidget()
+        self.image_preview_frame.setObjectName("imagePreviewFrame")
+        self.image_preview_frame.hide()
+
+        preview_layout = QHBoxLayout(self.image_preview_frame)
+        preview_layout.setContentsMargins(8, 6, 8, 6)
+        preview_layout.setSpacing(8)
+
+        self.image_preview_label = QLabel()
+        self.image_preview_label.setObjectName("imagePreviewLabel")
+        self.image_preview_label.setFixedHeight(84)
+        self.image_preview_label.setMinimumWidth(120)
+        self.image_preview_label.setScaledContents(True)
+
+        self.image_preview_hint = QLabel(
+            "Image ready \u2014 send it as-is or write a message with it first."
+        )
+        self.image_preview_hint.setObjectName("imagePreviewHint")
+        self.image_preview_hint.setWordWrap(True)
+
+        self.image_preview_remove_button = QPushButton("Remove")
+        self.image_preview_remove_button.clicked.connect(
+            self.clear_staged_image
+        )
+
+        preview_layout.addWidget(self.image_preview_label)
+        preview_layout.addWidget(self.image_preview_hint, 1)
+        preview_layout.addWidget(self.image_preview_remove_button)
+
+        chat_layout.addWidget(self.image_preview_frame)
+
         input_row = QHBoxLayout()
 
         input_row.setSpacing(
@@ -477,6 +636,10 @@ class ChatWindow(QMainWindow):
 
         button_column.addWidget(
             self.send_button
+        )
+
+        button_column.addWidget(
+            self.screenshot_button
         )
 
         input_row.addLayout(
@@ -516,7 +679,7 @@ class ChatWindow(QMainWindow):
 
         self.model_webview.setUrl(
             QUrl(
-                "http://127.0.0.1:8000/ui/viewer.html"
+                self.viewer_url()
             )
         )
 
@@ -627,7 +790,6 @@ class ChatWindow(QMainWindow):
             "Write a message..."
         )
 
-        # --- REFINED INPUT HEIGHT (Approx 3 lines) ---
         self.hud_input.setFixedHeight(
             63
         )
@@ -675,12 +837,32 @@ class ChatWindow(QMainWindow):
             self.send_hud_message
         )
 
+        self.hud_screenshot_button = QPushButton(
+            "Shot"
+        )
+
+        self.hud_screenshot_button.setObjectName(
+            "hudSendButton"
+        )
+
+        self.hud_screenshot_button.setToolTip(
+            "Send the image currently on the clipboard to Historia."
+        )
+
+        self.hud_screenshot_button.clicked.connect(
+            self.manual_screenshot_send
+        )
+
         hud_button_column.addWidget(
             self.hud_voice_button
         )
 
         hud_button_column.addWidget(
             self.hud_send_button
+        )
+
+        hud_button_column.addWidget(
+            self.hud_screenshot_button
         )
 
         hud_input_row.addLayout(
@@ -707,13 +889,328 @@ class ChatWindow(QMainWindow):
 
         self.model_overlay.raise_()
 
-        self.pages.addWidget(
-            self.chat_page
+        self.pages.addWidget(self.chat_page)
+        self.pages.addWidget(self.model_page)
+
+        # --- Options Page Setup ---
+        self.options_page = QWidget()
+        options_layout = QVBoxLayout(self.options_page)
+        
+        self.options_tabs = QTabWidget()
+        
+        # Sub-tab 1: System Options
+        self.system_options_tab = QWidget()
+        system_options_layout = QVBoxLayout(self.system_options_tab)
+        
+        self.tts_checkbox = QCheckBox("Enable TTS")
+        self.tts_checkbox.setChecked(self.system_options.get("tts_enabled", True))
+        self.tts_checkbox.stateChanged.connect(self.on_tts_toggled)
+        
+        system_options_layout.addWidget(self.tts_checkbox)
+
+        # --- Web Search API (provider-based, Bing fallback) ---
+        self.web_search_api_checkbox = QCheckBox("Enable Web Search API")
+        self.web_search_api_checkbox.setChecked(
+            self.system_options.get("web_search_api_enabled", False)
         )
 
-        self.pages.addWidget(
-            self.model_page
+        web_search_provider_label = QLabel("Search Provider")
+        self.web_search_provider_combo = QComboBox()
+        for provider_key in get_available_search_providers():
+            provider_cls = SEARCH_PROVIDERS[provider_key]
+            self.web_search_provider_combo.addItem(
+                provider_cls.display_name,
+                provider_key,
+            )
+
+        # Select the saved provider; fall back to the first entry when
+        # the saved value is unknown (e.g. an old/new config).
+        saved_provider = str(
+            self.system_options.get("web_search_provider", "")
         )
+        provider_index = self.web_search_provider_combo.findData(
+            saved_provider
+        )
+        if provider_index < 0:
+            provider_index = 0
+        self.web_search_provider_combo.setCurrentIndex(provider_index)
+
+        # Normalise the saved value so an unknown provider can never
+        # leak into the agent.
+        self.system_options["web_search_provider"] = (
+            self.web_search_provider_combo.itemData(
+                self.web_search_provider_combo.currentIndex()
+            )
+        )
+
+        self.web_search_key_label = QLabel("")
+        self.web_search_api_key_edit = QLineEdit()
+        self.web_search_api_key_edit.setText(
+            self.system_options.get("web_search_api_key", "")
+        )
+
+        # Label/placeholder follow the selected provider (e.g. "Tavily
+        # API Key").  Connects below; safe to call now.
+        self._sync_web_search_widgets()
+
+        # Connect AFTER the initial setChecked()/setCurrentIndex()/
+        # setText() so loading the saved values does not re-trigger the
+        # handlers at startup.
+        self.web_search_api_checkbox.stateChanged.connect(
+            self.on_web_search_api_toggled
+        )
+        self.web_search_provider_combo.currentIndexChanged.connect(
+            self.on_web_search_provider_changed
+        )
+        self.web_search_api_key_edit.textChanged.connect(
+            self.on_web_search_api_key_changed
+        )
+
+        system_options_layout.addWidget(self.web_search_api_checkbox)
+        system_options_layout.addWidget(web_search_provider_label)
+        system_options_layout.addWidget(self.web_search_provider_combo)
+        system_options_layout.addWidget(self.web_search_key_label)
+        system_options_layout.addWidget(self.web_search_api_key_edit)
+
+        # Push the normalised provider value into the agent (the earlier
+        # apply_web_search_options() call in __init__ ran before these
+        # widgets existed).
+        self.apply_web_search_options()
+
+        system_options_layout.addStretch()
+
+        # ============================
+        # SUB-TAB: VISION OPTIONS
+        # All screenshot-vision settings live here (moved out of the
+        # System Options tab), including the three delivery options:
+        #   1. direct send on hotkey capture
+        #   2. paste into the chat with Ctrl + V
+        #   3. automatic full-screen capture after every reply
+        # ============================
+        self.vision_options_tab = QWidget()
+        vision_options_layout = QVBoxLayout(self.vision_options_tab)
+        vision_options_layout.setContentsMargins(12, 12, 12, 12)
+        vision_options_layout.setSpacing(8)
+
+        self.vision_checkbox = QCheckBox(
+            "Enable screenshot vision (read captured images automatically)"
+        )
+        self.vision_checkbox.setChecked(
+            self.system_options.get("vision_enabled", True)
+        )
+
+        vision_hotkey_label = QLabel(
+            "Screenshot hotkey (pynput syntax: insert, a, <f8>, "
+            "<ctrl>+<shift>+<s>)"
+        )
+
+        self.vision_hotkey_edit = QLineEdit()
+        self.vision_hotkey_edit.setPlaceholderText("insert")
+        self.vision_hotkey_edit.setText(
+            str(self.system_options.get("vision_hotkey", "insert"))
+        )
+
+        self.vision_poll_checkbox = QCheckBox(
+            "Also poll the clipboard for newly copied images"
+        )
+        self.vision_poll_checkbox.setChecked(
+            self.system_options.get("vision_clipboard_polling", False)
+        )
+
+        # --- Option 1: direct send on hotkey capture ---
+        self.vision_direct_checkbox = QCheckBox(
+            "Send directly when a screenshot is taken with the hotkey"
+        )
+        self.vision_direct_checkbox.setChecked(
+            bool(self.system_options.get("vision_direct_on_hotkey", True))
+        )
+        vision_direct_hint = QLabel(
+            "When on, a hotkey capture is sent to Historia right away. "
+            "When off, the capture is staged above the chat so you can "
+            "add a message first (needs the Ctrl + V option below)."
+        )
+        vision_direct_hint.setObjectName("visionOptionHint")
+        vision_direct_hint.setWordWrap(True)
+
+        # --- Option 2: paste a screenshot into the chat (Ctrl + V) ---
+        self.vision_paste_checkbox = QCheckBox(
+            "Let me paste a screenshot into the chat (Ctrl + V)"
+        )
+        self.vision_paste_checkbox.setChecked(
+            bool(self.system_options.get("vision_paste_in_chat", True))
+        )
+        vision_paste_hint = QLabel(
+            "When on, Ctrl + V with an image on the clipboard shows the "
+            "image above the chat. Send it as-is, or write a message "
+            "with it before sending."
+        )
+        vision_paste_hint.setObjectName("visionOptionHint")
+        vision_paste_hint.setWordWrap(True)
+
+        # --- Option 3: automatic capture after every reply ---
+        self.vision_auto_checkbox = QCheckBox(
+            "Automatically send a full-screen screenshot after each reply"
+        )
+        self.vision_auto_checkbox.setChecked(
+            bool(
+                self.system_options.get(
+                    "vision_auto_after_generation",
+                    False,
+                )
+            )
+        )
+        vision_auto_hint = QLabel(
+            "When on, a few seconds after every reply Historia captures "
+            "the full screen, answers it, and repeats until you turn "
+            "this off or reset the chat."
+        )
+        vision_auto_hint.setObjectName("visionOptionHint")
+        vision_auto_hint.setWordWrap(True)
+
+        vision_delay_label = QLabel(
+            "Delay before the automatic screenshot (seconds)"
+        )
+        self.vision_auto_delay_spin = QSpinBox()
+        self.vision_auto_delay_spin.setRange(1, 300)
+        self.vision_auto_delay_spin.setValue(
+            int(self.system_options.get("vision_auto_delay_seconds", 2))
+        )
+
+        # Connect AFTER the initial setChecked()/setText()/setValue() so
+        # loading the saved values does not re-trigger the handlers at
+        # startup.
+        self.vision_checkbox.stateChanged.connect(
+            self.on_vision_toggled
+        )
+        self.vision_hotkey_edit.editingFinished.connect(
+            self.on_vision_hotkey_changed
+        )
+        self.vision_poll_checkbox.stateChanged.connect(
+            self.on_vision_poll_toggled
+        )
+        self.vision_direct_checkbox.stateChanged.connect(
+            self.on_vision_direct_toggled
+        )
+        self.vision_paste_checkbox.stateChanged.connect(
+            self.on_vision_paste_toggled
+        )
+        self.vision_auto_checkbox.stateChanged.connect(
+            self.on_vision_auto_toggled
+        )
+        self.vision_auto_delay_spin.valueChanged.connect(
+            self.on_vision_auto_delay_changed
+        )
+
+        vision_options_layout.addWidget(self.vision_checkbox)
+        vision_options_layout.addWidget(vision_hotkey_label)
+        vision_options_layout.addWidget(self.vision_hotkey_edit)
+        vision_options_layout.addWidget(self.vision_poll_checkbox)
+        vision_options_layout.addWidget(self.vision_direct_checkbox)
+        vision_options_layout.addWidget(vision_direct_hint)
+        vision_options_layout.addWidget(self.vision_paste_checkbox)
+        vision_options_layout.addWidget(vision_paste_hint)
+        vision_options_layout.addWidget(self.vision_auto_checkbox)
+        vision_options_layout.addWidget(vision_auto_hint)
+        vision_options_layout.addWidget(vision_delay_label)
+        vision_options_layout.addWidget(self.vision_auto_delay_spin)
+
+        vision_options_layout.addStretch()
+        
+        # Sub-tab 2: Character Customization
+        self.character_customization_tab = QWidget()
+        char_custom_layout = QVBoxLayout(self.character_customization_tab)
+        char_custom_layout.setContentsMargins(12, 12, 12, 12)
+        char_custom_layout.setSpacing(8)
+
+        # --- Character prompt folder ---
+        character_label = QLabel("Character")
+        character_label.setObjectName("characterLabel")
+        char_custom_layout.addWidget(character_label)
+
+        self.character_folder_combo = QComboBox()
+        self.character_folder_combo.setObjectName("characterFolderCombo")
+        char_custom_layout.addWidget(self.character_folder_combo)
+
+        self.character_browse_button = QPushButton("Browse...")
+        self.character_browse_button.clicked.connect(
+            self.browse_character_folder
+        )
+        char_custom_layout.addWidget(
+            self.character_browse_button,
+            0,
+            Qt.AlignmentFlag.AlignLeft,
+        )
+
+        # --- VRM model ---
+        vrm_model_label = QLabel("VRM Model")
+        vrm_model_label.setObjectName("vrmModelLabel")
+        char_custom_layout.addWidget(vrm_model_label)
+
+        self.vrm_model_combo = QComboBox()
+        self.vrm_model_combo.setObjectName("vrmModelCombo")
+        char_custom_layout.addWidget(self.vrm_model_combo)
+
+        self.vrm_model_browse_button = QPushButton("Browse...")
+        self.vrm_model_browse_button.clicked.connect(
+            self.browse_vrm_model
+        )
+        char_custom_layout.addWidget(
+            self.vrm_model_browse_button,
+            0,
+            Qt.AlignmentFlag.AlignLeft,
+        )
+
+        # --- Active selection status ---
+        self.character_status_label = QLabel("")
+        self.character_status_label.setObjectName("characterStatusLabel")
+        self.character_status_label.setWordWrap(True)
+        char_custom_layout.addWidget(self.character_status_label)
+
+        char_custom_layout.addStretch()
+
+        # Fill the combos and restore the saved selections BEFORE
+        # connecting the handlers so startup does not re-trigger them.
+        self.populate_character_folder_combo()
+        self.populate_vrm_model_combo()
+
+        if self.selected_character_dir is not None:
+            self._select_combo_by_data(
+                self.character_folder_combo,
+                str(self.selected_character_dir),
+            )
+        elif (self.avatar_root / "historia").is_dir():
+            self._select_combo_by_data(
+                self.character_folder_combo,
+                str(self.avatar_root / "historia"),
+            )
+
+        if self.selected_vrm_model:
+            self._select_combo_by_data(
+                self.vrm_model_combo,
+                self.selected_vrm_model,
+            )
+
+        if self._vrm_default_fallback:
+            self.append_system_message(
+                "The saved VRM model could not be found on disk, "
+                "so the default Historia.vrm is used instead."
+            )
+
+        self._sync_character_status()
+
+        self.character_folder_combo.currentIndexChanged.connect(
+            self.on_character_folder_changed
+        )
+        self.vrm_model_combo.currentIndexChanged.connect(
+            self.on_vrm_model_changed
+        )
+        
+        self.options_tabs.addTab(self.system_options_tab, "System Options")
+        self.options_tabs.addTab(self.vision_options_tab, "Vision Options")
+        self.options_tabs.addTab(self.character_customization_tab, "Character Customization")
+        
+        options_layout.addWidget(self.options_tabs)
+        self.pages.addWidget(self.options_page)
 
         top_bar = QHBoxLayout()
 
@@ -721,17 +1218,10 @@ class ChatWindow(QMainWindow):
             4
         )
 
-        top_bar.addWidget(
-            self.chat_tab_button
-        )
-
-        top_bar.addWidget(
-            self.model_tab_button
-        )
-
-        top_bar.addStretch(
-            1
-        )
+        top_bar.addWidget(self.chat_tab_button)
+        top_bar.addWidget(self.model_tab_button)
+        top_bar.addWidget(self.options_tab_button)
+        top_bar.addStretch(1)
 
         top_bar.addWidget(
             self.instructions_button
@@ -805,6 +1295,26 @@ class ChatWindow(QMainWindow):
             QPushButton:hover { background: #282c36; }
             QPushButton:pressed { background: #343945; }
             QPushButton:disabled { color: #777d88; background: #17191e; }
+
+            /* OPTIONS PAGE COMBO BOX */
+            QComboBox {
+                background: #17191f;
+                color: #eeeeee;
+                border: 1px solid #30343d;
+                border-radius: 9px;
+                padding: 8px 12px;
+                font-size: 13px;
+            }
+            QComboBox:hover { background: #1d2027; }
+            QComboBox:disabled { color: #777d88; background: #17191e; }
+            QComboBox::drop-down { border: none; width: 20px; }
+            QComboBox QAbstractItemView {
+                background: #1b1e26;
+                color: #eeeeee;
+                border: 1px solid #383d49;
+                selection-background-color: #282c36;
+                outline: none;
+            }
 
             /* NORMAL CHAT */
             QTextEdit#chatView, QPlainTextEdit {
@@ -919,6 +1429,30 @@ class ChatWindow(QMainWindow):
                 padding: 8px;
                 font-size: 12px;
             }
+
+            /* STAGED IMAGE PREVIEW (Ctrl + V paste) */
+            QWidget#imagePreviewFrame {
+                background: #1b1e26;
+                border: 1px solid #383d49;
+                border-radius: 10px;
+            }
+            QLabel#imagePreviewLabel {
+                background: #101218;
+                border: 1px solid #30343d;
+                border-radius: 6px;
+            }
+            QLabel#imagePreviewHint {
+                background: transparent;
+                color: #858b99;
+                font-size: 11px;
+            }
+
+            /* VISION OPTIONS TAB HINTS */
+            QLabel#visionOptionHint {
+                background: transparent;
+                color: #858b99;
+                font-size: 11px;
+            }
             """
         )
 
@@ -977,7 +1511,7 @@ class ChatWindow(QMainWindow):
 
             self.model_webview.setUrl(
                 QUrl(
-                    "http://127.0.0.1:8000/ui/viewer.html"
+                    self.viewer_url()
                 )
             )
 
@@ -994,47 +1528,19 @@ class ChatWindow(QMainWindow):
                 )
             )
 
-        self.pages.setCurrentIndex(
-            page
-        )
+        self.pages.setCurrentIndex(page)
 
-        if page == 0:
-
-            self.chat_tab_button.setProperty(
-                "active",
-                True,
-            )
-
-            self.model_tab_button.setProperty(
-                "active",
-                False,
-            )
-
-        else:
-
-            self.chat_tab_button.setProperty(
-                "active",
-                False,
-            )
-
-            self.model_tab_button.setProperty(
-                "active",
-                True,
-            )
+        self.chat_tab_button.setProperty("active", page == 0)
+        self.model_tab_button.setProperty("active", page == 1)
+        self.options_tab_button.setProperty("active", page == 2)
 
         for button in (
             self.chat_tab_button,
             self.model_tab_button,
+            self.options_tab_button,
         ):
-
-            button.style().unpolish(
-                button
-            )
-
-            button.style().polish(
-                button
-            )
-
+            button.style().unpolish(button)
+            button.style().polish(button)
             button.update()
 
     # ========================================================
@@ -1046,6 +1552,27 @@ class ChatWindow(QMainWindow):
         obj,
         event,
         ) -> bool:
+
+        # The filter is installed on input_box before every attribute
+        # of the window exists, and Qt can deliver layout events to
+        # input_box synchronously while __init__ is still running.
+        # Bail out until the object is fully built so a partially
+        # constructed window never raises AttributeError here.
+        if (
+            not hasattr(
+                self,
+                "input_box",
+            )
+            or not hasattr(
+                self,
+                "hud_input",
+            )
+        ):
+
+            return super().eventFilter(
+                obj,
+                event,
+            )
 
         if (
             obj is self.input_box
@@ -1087,6 +1614,41 @@ class ChatWindow(QMainWindow):
                     else:
 
                         self.send_message()
+
+                    return True
+
+            # --- Option 2: paste an image into the chat (Ctrl + V) ---
+            # When the clipboard holds an image, stage it above the
+            # input (ChatGPT-style) instead of pasting text; the user
+            # can then send it as-is or with a written message.
+            # NOTE: Qt has no Paste event type; a paste reaches the
+            # widget as a Ctrl + V KeyPress, so match that combination
+            # here. When the clipboard holds no image we fall through
+            # and the widget pastes its text as usual.
+            if (
+                obj is self.input_box
+                and event.type()
+                == QEvent.Type.KeyPress
+                and event.key()
+                == Qt.Key_V
+                and event.modifiers()
+                == Qt.ControlModifier
+                and bool(
+                    self.system_options.get(
+                        "vision_paste_in_chat",
+                        True,
+                    )
+                )
+            ):
+
+                try:
+                    image = read_clipboard_image()
+                except Exception:
+                    image = None
+
+                if image is not None:
+
+                    self.stage_image(image, "paste")
 
                     return True
 
@@ -1205,6 +1767,14 @@ class ChatWindow(QMainWindow):
         self.chat_view.clear()
 
         self.hud_log.clear()
+
+        # Reset is the explicit end of the automatic screenshot loop
+        # (option 3): stop the pending capture and the armed timer,
+        # and drop any staged image.
+        if getattr(self, "_auto_vision_timer", None) is not None:
+            self._auto_vision_timer.stop()
+        self._pending_screenshot = None
+        self.clear_staged_image()
 
     # ========================================================
     # CHAT INSTRUCTIONS
@@ -1378,6 +1948,14 @@ class ChatWindow(QMainWindow):
             False
         )
 
+        self.screenshot_button.setEnabled(
+            False
+        )
+
+        self.hud_screenshot_button.setEnabled(
+            False
+        )
+
         self.reset_button.setEnabled(
             False
         )
@@ -1539,6 +2117,14 @@ class ChatWindow(QMainWindow):
             True
         )
 
+        self.screenshot_button.setEnabled(
+            True
+        )
+
+        self.hud_screenshot_button.setEnabled(
+            True
+        )
+
         self.reset_button.setEnabled(
             True
         )
@@ -1652,8 +2238,9 @@ class ChatWindow(QMainWindow):
     def send_message(self) -> None:
 
         text = self.input_box.toPlainText().strip()
+        staged_image = self._staged_image
 
-        if not text:
+        if not text and staged_image is None:
             return
 
         self.tts.stop()
@@ -1663,6 +2250,27 @@ class ChatWindow(QMainWindow):
 
         self.input_box.clear()
         self.hud_input.clear()
+
+        if staged_image is not None:
+            # Option 2: an image was staged above the input (Ctrl + V
+            # paste). Send it together with the message the user wrote,
+            # or on its own with a short fallback instruction.
+            self._staged_image = None
+            self._staged_source = ""
+            self.image_preview_frame.hide()
+
+            self._send_screenshot_now(
+                staged_image,
+                "paste",
+                api_text=(
+                    text
+                    if text
+                    else PASTED_IMAGE_FALLBACK_PROMPT
+                ),
+                display_text=text or None,
+            )
+
+            return
 
         self.append_user_message(text)
 
@@ -1679,10 +2287,33 @@ class ChatWindow(QMainWindow):
         self.hud_send_button.setEnabled(False)
         self.voice_button.setEnabled(False)
         self.hud_voice_button.setEnabled(False)
+        self.screenshot_button.setEnabled(False)
+        self.hud_screenshot_button.setEnabled(False)
         self.reset_button.setEnabled(False)
 
+        self._start_chat_worker(
+            self._build_request_history()
+        )
+
+    # ========================================================
+    # REQUEST HISTORY (shared by text + screenshot messages)
+    # ========================================================
+
+    def _build_request_history(
+        self,
+    ) -> list[dict]:
+
+        """Build the message list for the next request.
+
+        The session instructions from the Chat Instructions panel are
+        read fresh on every message and added as an extra system
+        message; the client merges all system messages into one
+        combined system prompt, so the instructions are seen on
+        every turn, not just the first one.
+        """
+
         history_dicts = [
-            {"role": m.role, "content": m.content} 
+            {"role": m.role, "content": m.content}
             for m in self.messages
         ]
 
@@ -1701,6 +2332,17 @@ class ChatWindow(QMainWindow):
                 },
             )
 
+        return history_dicts
+
+    # ========================================================
+    # CHAT WORKER (shared by text + screenshot messages)
+    # ========================================================
+
+    def _start_chat_worker(
+        self,
+        history_dicts: list[dict],
+    ) -> None:
+
         self.worker = ChatWorker(
             self.agent,
             history_dicts,
@@ -1712,6 +2354,375 @@ class ChatWindow(QMainWindow):
         self.worker.finished.connect(self.worker.deleteLater)
 
         self.worker.start()
+
+    # ========================================================
+    # SCREENSHOT VISION
+    # ========================================================
+
+    def apply_vision_options(self) -> None:
+        """Push the screenshot-vision options into the watcher bridge."""
+        if getattr(self, "screenshot_bridge", None) is None:
+            return
+
+        self.screenshot_bridge.set_options(
+            enabled=bool(
+                self.system_options.get("vision_enabled", True)
+            ),
+            hotkey=str(
+                self.system_options.get("vision_hotkey", "insert")
+            ).strip(),
+            enable_polling=bool(
+                self.system_options.get("vision_clipboard_polling", False)
+            ),
+        )
+
+        self.save_system_options()
+
+    def on_vision_toggled(self, state: int) -> None:
+        self.system_options["vision_enabled"] = (
+            state == Qt.CheckState.Checked.value
+        )
+        self.apply_vision_options()
+
+    def on_vision_hotkey_changed(self) -> None:
+        self.system_options["vision_hotkey"] = (
+            self.vision_hotkey_edit.text().strip()
+        )
+        self.apply_vision_options()
+
+    def on_vision_poll_toggled(self, state: int) -> None:
+        self.system_options["vision_clipboard_polling"] = (
+            state == Qt.CheckState.Checked.value
+        )
+        self.apply_vision_options()
+
+    def on_vision_direct_toggled(self, state: int) -> None:
+        # Option 1: hotkey captures are sent straight to the model.
+        self.system_options["vision_direct_on_hotkey"] = (
+            state == Qt.CheckState.Checked.value
+        )
+        self.save_system_options()
+
+    def on_vision_paste_toggled(self, state: int) -> None:
+        # Option 2: Ctrl + V stages the clipboard image above the chat.
+        self.system_options["vision_paste_in_chat"] = (
+            state == Qt.CheckState.Checked.value
+        )
+        if not self.system_options["vision_paste_in_chat"]:
+            self.clear_staged_image()
+        self.save_system_options()
+
+    def on_vision_auto_toggled(self, state: int) -> None:
+        # Option 3: automatic full-screen capture after every reply.
+        enabled = (state == Qt.CheckState.Checked.value)
+        self.system_options["vision_auto_after_generation"] = enabled
+        if not enabled:
+            self._auto_vision_timer.stop()
+        self.save_system_options()
+
+    def on_vision_auto_delay_changed(self, value: int) -> None:
+        self.system_options["vision_auto_delay_seconds"] = int(value)
+        self.save_system_options()
+
+    # --- Incoming screenshots (from the global watcher) ---
+
+    def handle_screenshot_ready(self, image, source: str) -> None:
+        """A new screenshot landed on the clipboard (any focus).
+
+        Option 1 decides what happens to captures made with the hotkey
+        (or picked up by clipboard polling):
+
+        * ON  (default, old behaviour) — send straight to the model.
+        * OFF — stage the image above the chat input so the user can
+                add a message first (needs option 2), or drop it with
+                a note when option 2 is off as well.
+        """
+        if source in ("hotkey", "clipboard"):
+
+            if bool(
+                self.system_options.get("vision_direct_on_hotkey", True)
+            ):
+                self.send_screenshot_message(image, source)
+                return
+
+            if bool(
+                self.system_options.get("vision_paste_in_chat", True)
+            ):
+                self.stage_image(image, source)
+                self.append_system_message(
+                    "Screenshot staged above the chat \u2014 send it "
+                    "as-is or write a message with it first."
+                )
+                return
+
+            self.append_system_message(
+                "Screenshot received, but direct sending and chat "
+                "pasting are both disabled."
+            )
+            return
+
+        self.send_screenshot_message(image, source)
+
+    def handle_screenshot_error(self, message: str) -> None:
+        self.append_system_message(
+            f"Screenshot reading: {message}"
+        )
+
+    def manual_screenshot_send(self) -> None:
+        """The "Screenshot" button: send whatever is on the clipboard."""
+        if (
+            self.worker is not None
+            and self.worker.isRunning()
+        ):
+            return
+
+        image = self.screenshot_bridge.read_now()
+
+        if image is None:
+            self.append_system_message(
+                "There is no image on the clipboard. Take a screenshot "
+                "first (e.g. Lightshot) or copy an image, then try "
+                "again."
+            )
+            return
+
+        self.send_screenshot_message(image, "manual")
+
+    def send_screenshot_message(self, image, source: str) -> None:
+        """Queue or send a captured image to the model."""
+        if (
+            self.worker is not None
+            and self.worker.isRunning()
+        ):
+            # Only the newest screenshot is kept; the model answers
+            # the previous conversation first.
+            self._pending_screenshot = (image, source)
+            self.append_system_message(
+                "I'm busy — I will look at the screenshot as soon as "
+                "I finish the current reply."
+            )
+            return
+
+        self._send_screenshot_now(image, source)
+
+    def _send_screenshot_now(
+        self,
+        image,
+        source: str,
+        api_text: str | None = None,
+        display_text: str | None = None,
+    ) -> None:
+        try:
+            payload = prepare_image(image)
+        except Exception as exc:
+            self.append_system_message(
+                f"Could not read the screenshot: {exc}"
+            )
+            return
+
+        source_labels = {
+            "hotkey": "screenshot (hotkey)",
+            "clipboard": "clipboard image",
+            "manual": "screenshot (clipboard)",
+            "auto": "auto screenshot",
+            "paste": "pasted image",
+        }
+
+        # The instruction the MODEL sees depends on the delivery mode:
+        # direct captures use the guarded "only if genuinely blurry"
+        # prompt, automatic captures use their own instruction, and a
+        # pasted image either carries the user's own message or the
+        # short fallback. The blur clause only exists in the direct
+        # prompt, so the other modes can never answer "it is not
+        # blurry".
+        if api_text is None:
+            api_text = (
+                AUTO_SCREENSHOT_PROMPT
+                if source == "auto"
+                else DIRECT_SCREENSHOT_PROMPT
+            )
+
+        if display_text is None:
+            display_text = (
+                f"[{source_labels.get(source, source)}] "
+                "Please look at this image and help me."
+            )
+
+        self.tts.stop()
+        self.stop_viewer_speech()
+        self._pcm_chunks.clear()
+        self._audio_sent_to_browser = False
+
+        self.append_user_message(display_text)
+        self._append_screenshot_image(image)
+
+        self.messages.append(
+            ChatMessage("user", display_text)
+        )
+
+        self.chat_view.append("<b>Historia:</b> ")
+        self.hud_log.append(
+            '<span style="color:#B8FFF5; font-weight:600;">'
+            "Historia:"
+            "</span> "
+        )
+
+        self.send_button.setEnabled(False)
+        self.hud_send_button.setEnabled(False)
+        self.voice_button.setEnabled(False)
+        self.hud_voice_button.setEnabled(False)
+        self.screenshot_button.setEnabled(False)
+        self.hud_screenshot_button.setEnabled(False)
+        self.reset_button.setEnabled(False)
+
+        history_dicts = self._build_request_history()
+
+        # Attach the image to the last user message for this request
+        # only; the in-memory history stays text-based. The system
+        # instructions survive this: attach_image only replaces the
+        # last USER message.
+        api_history = self.vision_service.attach_image(
+            history_dicts,
+            payload,
+            text=api_text,
+        )
+
+        self._start_chat_worker(api_history)
+
+    def _flush_pending_screenshot(self) -> None:
+        pending = self._pending_screenshot
+        if pending is None:
+            return
+
+        self._pending_screenshot = None
+        image, source = pending
+        self._send_screenshot_now(image, source)
+
+    def _pil_to_scaled_pixmap(
+        self,
+        image,
+        max_width: int,
+    ) -> QPixmap:
+        """Convert a PIL image to a smoothly scaled QPixmap."""
+        rgb = image.convert("RGB")
+        width, height = rgb.size
+
+        qimage = QImage(
+            rgb.tobytes("raw", "RGB"),
+            width,
+            height,
+            width * 3,
+            QImage.Format.Format_RGB888,
+        )
+
+        pixmap = QPixmap.fromImage(qimage)
+
+        if pixmap.width() > max_width:
+            pixmap = pixmap.scaledToWidth(
+                max_width,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+
+        return pixmap
+
+    def _append_screenshot_image(self, image) -> None:
+        """Show the captured image (scaled) in the chat log."""
+        pixmap = self._pil_to_scaled_pixmap(image, max_width=320)
+
+        name = f"screenshot_{uuid.uuid4().hex}"
+        self.chat_view.document().addResource(
+            QTextDocument.ResourceType.ImageResource,
+            QUrl(name),
+            pixmap,
+        )
+        self.chat_view.append(f'<img src="{name}">')
+
+    # ========================================================
+    # STAGED IMAGE (Ctrl + V paste into the chat, option 2)
+    # ========================================================
+
+    def stage_image(self, image, source: str) -> None:
+        """Stage an image above the chat input (ChatGPT-style).
+
+        The user can then either send it as-is or write a message and
+        send the image together with the text. A new paste replaces
+        the previously staged image.
+        """
+        self._staged_image = image
+        self._staged_source = str(source)
+        self._update_image_preview()
+
+    def clear_staged_image(self) -> None:
+        """Remove the staged image (Remove button / reset / send)."""
+        self._staged_image = None
+        self._staged_source = ""
+        self.image_preview_frame.hide()
+
+    def _update_image_preview(self) -> None:
+        """Refresh the preview frame for the currently staged image."""
+        if self._staged_image is None:
+            self.image_preview_frame.hide()
+            return
+
+        self.image_preview_label.setPixmap(
+            self._pil_to_scaled_pixmap(
+                self._staged_image,
+                max_width=220,
+            )
+        )
+        self.image_preview_frame.show()
+
+    # ========================================================
+    # AUTO SCREENSHOT (after every reply, option 3)
+    # ========================================================
+
+    def _schedule_auto_screenshot(self) -> None:
+        """Arm the one-shot timer that captures the full screen a
+        couple of seconds after a reply finished (option 3).
+
+        Called after every successful reply; while the option is on
+        this is what makes the capture \u2192 answer \u2192 capture loop
+        repeat.
+        """
+        if not bool(
+            self.system_options.get("vision_auto_after_generation", False)
+        ):
+            return
+
+        try:
+            delay_seconds = int(
+                self.system_options.get("vision_auto_delay_seconds", 2)
+            )
+        except (TypeError, ValueError):
+            delay_seconds = 2
+        delay_seconds = max(1, min(300, delay_seconds))
+
+        self._auto_vision_timer.start(delay_seconds * 1000)
+
+    def _fire_auto_screenshot(self) -> None:
+        """Timer callback: grab the full screen and send it to the model."""
+        if not bool(
+            self.system_options.get("vision_auto_after_generation", False)
+        ):
+            return
+
+        try:
+            image = grab_full_screen()
+        except Exception as exc:
+            self.append_system_message(
+                f"Auto screenshot failed: {exc}"
+            )
+            return
+
+        if self.worker is not None and self.worker.isRunning():
+            # Busy (e.g. the reply that armed the timer is still
+            # streaming) — queue the capture; it is sent as soon as
+            # the current reply finishes and the loop continues from
+            # there.
+            self._pending_screenshot = (image, "auto")
+            return
+
+        self._send_screenshot_now(image, "auto")
 
     # ========================================================
     # TOKEN
@@ -1732,9 +2743,8 @@ class ChatWindow(QMainWindow):
 
         self.scroll_chat_to_bottom()
 
-        self.tts.feed_text(
-            token
-        )
+        if self.system_options.get("tts_enabled", True):
+            self.tts.feed_text(token)
 
     # ========================================================
     # REPLY
@@ -1758,6 +2768,13 @@ class ChatWindow(QMainWindow):
 
         self.worker = None
 
+        self._flush_pending_screenshot()
+
+        # Option 3: a successful reply keeps the automatic
+        # screenshot \u2192 answer loop going (until disabled or the
+        # chat is reset).
+        self._schedule_auto_screenshot()
+
     # ========================================================
     # ERROR
     # ========================================================
@@ -1771,18 +2788,20 @@ class ChatWindow(QMainWindow):
         self.stop_viewer_speech()
 
         self.append_system_message(
-            f"llama.cpp request failed: {message}"
+            f"Request failed: {message}"
         )
 
         QMessageBox.warning(
             self,
-            "Connection error",
+            "Request failed",
             message,
         )
 
         self.restore_buttons()
 
         self.worker = None
+
+        self._flush_pending_screenshot()
 
     # ========================================================
     # RESIZE
@@ -1817,6 +2836,13 @@ class ChatWindow(QMainWindow):
 
         self.viewer_server.stop()
 
+        if (
+            getattr(self, "screenshot_bridge", None)
+            is not None
+        ):
+
+            self.screenshot_bridge.stop()
+
         self.tts.stop()
         self.stop_viewer_speech()
 
@@ -1843,6 +2869,409 @@ class ChatWindow(QMainWindow):
             )
 
         event.accept()
+
+    # ========================================================
+    # OPTIONS & CONFIGURATION
+    # ========================================================
+
+    def on_tts_toggled(self, state: int) -> None:
+        enabled = (state == Qt.CheckState.Checked.value)
+        self.system_options["tts_enabled"] = enabled
+        self.save_system_options()
+
+    # --- Web Search API options ---
+    def on_web_search_api_toggled(self, state: int) -> None:
+        enabled = (state == Qt.CheckState.Checked.value)
+        self.system_options["web_search_api_enabled"] = enabled
+        self._sync_web_search_widgets()
+        self.apply_web_search_options()
+        self.save_system_options()
+
+    def on_web_search_provider_changed(self, index: int) -> None:
+        provider_key = self.web_search_provider_combo.itemData(index)
+        if provider_key is None:
+            return
+        self.system_options["web_search_provider"] = provider_key
+        self._sync_web_search_widgets()
+        self.apply_web_search_options()
+        self.save_system_options()
+
+    def on_web_search_api_key_changed(self, text: str) -> None:
+        self.system_options["web_search_api_key"] = text
+        self.apply_web_search_options()
+        self.save_system_options()
+
+    def _sync_web_search_widgets(self) -> None:
+        """Enable/disable the provider widgets with the checkbox and
+        show the API-key label/placeholder of the selected provider
+        (so new providers like Brave need no UI code changes)."""
+        enabled = self.web_search_api_checkbox.isChecked()
+        self.web_search_provider_combo.setEnabled(enabled)
+        self.web_search_api_key_edit.setEnabled(enabled)
+
+        provider_key = self.web_search_provider_combo.currentData()
+        provider_cls = SEARCH_PROVIDERS.get(provider_key or "")
+        if provider_cls is not None:
+            self.web_search_key_label.setText(provider_cls.api_key_label)
+            self.web_search_api_key_edit.setPlaceholderText(
+                provider_cls.api_key_placeholder
+            )
+
+    def apply_web_search_options(self) -> None:
+        """Push the current web-search options into the agent's
+        SafeWebTool instance so the next search immediately uses
+        the selected provider API (Bing scraping fallback)."""
+        if getattr(self, "agent", None) is None:
+            return
+
+        self.agent.web.use_search_api = bool(
+            self.system_options.get("web_search_api_enabled", False)
+        )
+
+        # The combo box is the runtime source of truth for the provider.
+        if getattr(self, "web_search_provider_combo", None) is not None:
+            provider = self.web_search_provider_combo.currentData()
+            if provider:
+                self.system_options["web_search_provider"] = provider
+        self.agent.web.search_provider = str(
+            self.system_options.get("web_search_provider", "tavily")
+        )
+        self.agent.web.search_api_key = str(
+            self.system_options.get("web_search_api_key", "")
+        )
+
+    # ========================================================
+    # CHARACTER CUSTOMIZATION (folder + VRM model)
+    # ========================================================
+
+    # --- Load / persist the saved selections ---
+
+    def _load_selected_character_dir(self) -> Path | None:
+        """Read the saved character folder.
+
+        Returns None when no folder was ever selected (the client then
+        falls back to avatar/historia). A saved path that no longer
+        exists is returned as-is so the user gets an explanatory error
+        the next time a message is sent.
+        """
+        value = self.character_customization.get("character_folder")
+        if not value:
+            return None
+
+        path = Path(str(value))
+        if not path.is_absolute():
+            path = self.project_root / path
+
+        return path
+
+    def _load_selected_vrm_model(self) -> str:
+        """Read the saved VRM model (project-relative path).
+
+        Falls back to the default Historia.vrm when nothing is saved or
+        the saved file cannot be found on disk.
+        """
+        value = self.character_customization.get("vrm_model")
+        if not value:
+            return self.default_vrm_model
+
+        path = Path(str(value))
+
+        if path.is_absolute():
+            # The viewer server can only serve files inside the
+            # project, so keep absolute values only when they are
+            # inside it.
+            try:
+                path = path.resolve().relative_to(self.project_root)
+            except (OSError, ValueError):
+                self._vrm_default_fallback = True
+                return self.default_vrm_model
+            return path.as_posix()
+
+        if (self.project_root / path).is_file():
+            return path.as_posix()
+
+        self._vrm_default_fallback = True
+        return self.default_vrm_model
+
+    def _save_selected_character_folder(self) -> None:
+        """Persist the selected character folder (project-relative when
+        possible so the config stays portable)."""
+        if self.selected_character_dir is None:
+            self.character_customization.pop("character_folder", None)
+        else:
+            folder = Path(self.selected_character_dir)
+            try:
+                self.character_customization["character_folder"] = (
+                    folder.relative_to(self.project_root).as_posix()
+                )
+            except ValueError:
+                self.character_customization["character_folder"] = str(folder)
+
+        self.save_character_customization()
+
+    # --- Combo helpers ---
+
+    @staticmethod
+    def _combo_find_or_add(
+        combo: QComboBox,
+        text: str,
+        data: str,
+    ) -> int:
+        index = combo.findData(data)
+        if index < 0:
+            combo.addItem(text, data)
+            index = combo.count() - 1
+        return index
+
+    @staticmethod
+    def _select_combo_by_data(
+        combo: QComboBox,
+        data: str,
+    ) -> None:
+        index = combo.findData(data)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
+    # --- Populate ---
+
+    def populate_character_folder_combo(self) -> None:
+        """List every character folder found in avatar/, plus the saved
+        folder when it points somewhere else."""
+        self.character_folder_combo.clear()
+
+        if self.avatar_root.is_dir():
+            for folder in sorted(
+                self.avatar_root.iterdir(),
+                key=lambda p: p.name.lower(),
+            ):
+                if folder.is_dir():
+                    self.character_folder_combo.addItem(
+                        folder.name,
+                        str(folder),
+                    )
+
+        if self.selected_character_dir is not None:
+            saved = Path(self.selected_character_dir)
+            self._combo_find_or_add(
+                self.character_folder_combo,
+                saved.name,
+                str(saved),
+            )
+
+    def populate_vrm_model_combo(self) -> None:
+        """List every .vrm model in assets/vrm/, plus the saved model
+        when it points somewhere else."""
+        self.vrm_model_combo.clear()
+
+        if self.vrm_directory.is_dir():
+            for file in sorted(
+                self.vrm_directory.iterdir(),
+                key=lambda p: p.name.lower(),
+            ):
+                if file.is_file() and file.suffix.lower() == ".vrm":
+                    self.vrm_model_combo.addItem(
+                        file.name,
+                        file.relative_to(self.project_root).as_posix(),
+                    )
+
+        if self.selected_vrm_model:
+            self._combo_find_or_add(
+                self.vrm_model_combo,
+                Path(self.selected_vrm_model).name,
+                self.selected_vrm_model,
+            )
+
+    # --- Viewer URL ---
+
+    def viewer_url(self) -> str:
+        """Build the viewer page URL with the selected VRM model."""
+        model = self.selected_vrm_model or self.default_vrm_model
+        return (
+            "http://127.0.0.1:8000/ui/viewer.html?model="
+            f"{urllib.parse.quote(model, safe='')}"
+        )
+
+    def _reload_model_viewer_if_active(self) -> None:
+        """Reload the model page (with the new model) when it is the
+        page the user is currently looking at."""
+        if getattr(self, "pages", None) is None:
+            return
+        if self.pages.currentIndex() == 1:
+            self.model_webview.setUrl(QUrl(self.viewer_url()))
+
+    # --- Status ---
+
+    def _sync_character_status(self) -> None:
+        if self.selected_character_dir is not None:
+            character_text = str(self.selected_character_dir)
+        else:
+            character_text = str(self.client.active_character_dir)
+
+        model_path_str = self.selected_vrm_model or self.default_vrm_model
+        model_path = Path(model_path_str)
+        if not model_path.is_absolute():
+            model_path = self.project_root / model_path
+        model_text = str(model_path)
+
+        self.character_status_label.setText(
+            f"Active character folder:\n{character_text}\n\n"
+            f"Active VRM model:\n{model_text}"
+        )
+
+    # --- Character folder handlers ---
+
+    def on_character_folder_changed(self, index: int) -> None:
+        if index < 0:
+            return
+
+        data = self.character_folder_combo.itemData(index)
+        if not data:
+            return
+
+        folder = Path(str(data))
+        self.selected_character_dir = folder
+
+        # Push the new folder into the LLM client.
+        self.client.character_dir = folder
+
+        self._save_selected_character_folder()
+        self._sync_character_status()
+
+        if not folder.is_dir():
+            QMessageBox.warning(
+                self,
+                "Character folder",
+                f"Character folder not found:\n{folder}\n\n"
+                "Messages will fail until the folder is available "
+                "again or another character is selected.",
+            )
+
+    def browse_character_folder(self) -> None:
+        start_dir = (
+            str(self.avatar_root)
+            if self.avatar_root.is_dir()
+            else str(self.project_root)
+        )
+
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select Character Folder",
+            start_dir,
+        )
+
+        if not folder:
+            return
+
+        folder_path = Path(folder)
+        index = self._combo_find_or_add(
+            self.character_folder_combo,
+            folder_path.name,
+            str(folder_path),
+        )
+        self.character_folder_combo.setCurrentIndex(index)
+
+    # --- VRM model handlers ---
+
+    def on_vrm_model_changed(self, index: int) -> None:
+        if index < 0:
+            return
+
+        data = self.vrm_model_combo.itemData(index)
+        if not data:
+            return
+
+        self.selected_vrm_model = str(data)
+        self.character_customization["vrm_model"] = self.selected_vrm_model
+        self.save_character_customization()
+        self._sync_character_status()
+        self._reload_model_viewer_if_active()
+
+    def browse_vrm_model(self) -> None:
+        start_dir = (
+            str(self.vrm_directory)
+            if self.vrm_directory.is_dir()
+            else str(self.project_root)
+        )
+
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select VRM Model",
+            start_dir,
+            "VRM Model (*.vrm)",
+        )
+
+        if not file_path:
+            return
+
+        path = Path(file_path)
+
+        if path.is_relative_to(self.project_root):
+            # Already inside the project, the local viewer server can
+            # serve it directly.
+            model_rel = path.relative_to(self.project_root).as_posix()
+        else:
+            # The viewer server can only serve files inside the
+            # project, so import the picked file into assets/vrm/.
+            self.vrm_directory.mkdir(parents=True, exist_ok=True)
+            target = self.vrm_directory / path.name
+
+            if target.exists():
+                QMessageBox.warning(
+                    self,
+                    "VRM Model",
+                    f"assets/vrm already contains a different file "
+                    f"named '{path.name}'. Rename the file and try "
+                    "again.",
+                )
+                return
+
+            try:
+                shutil.copy2(path, target)
+            except OSError as exc:
+                QMessageBox.warning(
+                    self,
+                    "VRM Model",
+                    f"Could not copy '{path.name}' into "
+                    f"assets/vrm: {exc}",
+                )
+                return
+
+            model_rel = f"assets/vrm/{path.name}"
+
+            self.append_system_message(
+                f"Imported '{path.name}' into assets/vrm/ for the "
+                "model viewer."
+            )
+
+        index = self._combo_find_or_add(
+            self.vrm_model_combo,
+            path.name,
+            model_rel,
+        )
+        self.vrm_model_combo.setCurrentIndex(index)
+
+    #Save System
+    def save_system_options(self) -> None:
+        try:
+            with open(self.system_options_file, 'w') as f:
+                json.dump(self.system_options, f)
+        except Exception as e:
+            print(f"Error saving system options: {e}")
+
+    def save_character_customization(self) -> None:
+        try:
+            with open(self.character_customization_file, 'w') as f:
+                json.dump(self.character_customization, f)
+        except Exception as e:
+            print(f"Error saving character customization: {e}")
+
+    def load_character_customization(self) -> None:
+        if self.character_customization_file.exists():
+            try:
+                with open(self.character_customization_file, 'r') as f:
+                    self.character_customization = json.load(f)
+            except Exception as e:
+                print(f"Error loading character customization: {e}")
 
 
 # ============================================================

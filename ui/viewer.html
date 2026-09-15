@@ -63,6 +63,34 @@
                 transform: rotate(360deg);
             }
         }
+
+        /* --------------------------------------------------------
+         * Startup error screen (shown when the model fails to load)
+         * -------------------------------------------------------- */
+        .error-box {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 14px;
+            max-width: 640px;
+            margin: 0 24px;
+            text-align: center;
+            color: #ffffff;
+        }
+
+        .error-title {
+            font-size: 20px;
+            font-weight: 700;
+            color: #ff6b6b;
+        }
+
+        .error-detail {
+            font-size: 14px;
+            line-height: 1.5;
+            color: #d8d8d8;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
     </style>
 </head>
 
@@ -124,7 +152,30 @@
      *     └── index.html   <-- this file
      */
 
-    const VRM_MODEL_URL = '../assets/vrm/Historia.vrm';
+    /*
+     * The model is chosen from the app's Character Customization tab.
+     * The app loads this page as:
+     *
+     *   viewer.html?model=assets/vrm/Historia.vrm
+     *
+     * where the value is a path relative to the project root. Without
+     * the parameter (or with an empty one) the default Historia.vrm is
+     * used.
+     */
+
+    const DEFAULT_VRM_MODEL_URL = '../assets/vrm/Historia.vrm';
+
+    const modelParameter =
+        new URLSearchParams(window.location.search)
+            .get('model');
+
+    const VRM_MODEL_URL =
+        (modelParameter && modelParameter.trim().length > 0)
+            ? '../' + modelParameter.trim().replace(/^[./]+/, '')
+            : DEFAULT_VRM_MODEL_URL;
+
+    const VRM_MODEL_NAME =
+        VRM_MODEL_URL.split('/').pop() || 'VRM model';
 
     const VRMA_DIRECTORY = '../assets/vrma/';
 
@@ -544,7 +595,8 @@
 
 
                     console.log(
-                        'Historia VRM loaded:',
+                        'VRM model loaded:',
+                        VRM_MODEL_NAME,
                         vrm
                     );
 
@@ -563,7 +615,7 @@
                             ) * 100;
 
                         console.log(
-                            `Loading Historia.vrm: ${percent.toFixed(1)}%`
+                            `Loading ${VRM_MODEL_NAME}: ${percent.toFixed(1)}%`
                         );
 
                     }
@@ -573,7 +625,7 @@
                 (error) => {
 
                     console.error(
-                        'Failed to load Historia.vrm:',
+                        `Failed to load ${VRM_MODEL_NAME}:`,
                         error
                     );
 
@@ -596,7 +648,7 @@
         if (!currentVrm) {
 
             throw new Error(
-                'Historia.vrm has not been loaded yet.'
+                'The VRM model has not been loaded yet.'
             );
 
         }
@@ -737,7 +789,7 @@
         if (!currentVrm) {
 
             throw new Error(
-                'Historia.vrm is not loaded.'
+                'The VRM model is not loaded.'
             );
 
         }
@@ -1724,6 +1776,39 @@
 
     }
 
+    function showLoadError(message) {
+
+        console.error(message);
+
+        const screen =
+            document.getElementById('loading-screen');
+
+        if (!screen) {
+            return;
+        }
+
+        // Keep the screen visible and turn it into an error report so
+        // the user always sees WHY the model did not appear.
+        screen.classList.remove('hidden');
+
+        screen.innerHTML = `
+            <div class="error-box">
+                <div class="error-title">
+                    Failed to load the VRM model
+                </div>
+                <div class="error-detail"></div>
+            </div>
+        `;
+
+        const detail =
+            screen.querySelector('.error-detail');
+
+        if (detail) {
+            detail.textContent = message;
+        }
+
+    }
+
     async function runStartupSequence() {
 
         // Keep the renderer completely hidden until every startup asset is ready.
@@ -1733,20 +1818,57 @@
         const backgroundPromise = loadBackground();
 
         // Load the VRM first because VRMA clips must be retargeted to it.
-        await loadVRM(VRM_MODEL_URL);
+        // A failure here is fatal: the user must be told on screen.
+        try {
 
-        // Greeting and Idle are both fully loaded before the screen is revealed.
-        [
-            greetingAnimationClip,
-            idleAnimationClip
-        ] = await Promise.all([
+            await loadVRM(VRM_MODEL_URL);
+
+        } catch (error) {
+
+            showLoadError(
+                `Could not load the VRM model "${VRM_MODEL_NAME}" from ` +
+                `"${VRM_MODEL_URL}".\n` +
+                (
+                    error && error.message
+                        ? error.message
+                        : String(error)
+                ) +
+                `\n\nCheck that the model file exists in the project's ` +
+                `assets/vrm folder and is a valid .vrm file, then open ` +
+                `the Model tab again.`
+            );
+
+            throw error;
+
+        }
+
+        /*
+         * The greeting, idle and background are best-effort: a swapped
+         * model may not retarget every VRMA clip, and the model must
+         * still be shown in that case.
+         */
+
+        const [
+            greetingResult,
+            idleResult
+        ] = await Promise.allSettled([
             loadVRMA(GREETING_VRMA_URL),
-            loadVRMA(IDLE_VRMA_URL),
-            backgroundPromise
-        ]).then((results) => [
-            results[0],
-            results[1]
+            loadVRMA(IDLE_VRMA_URL)
         ]);
+
+        greetingAnimationClip =
+            greetingResult.status === 'fulfilled'
+                ? greetingResult.value
+                : null;
+
+        idleAnimationClip =
+            idleResult.status === 'fulfilled'
+                ? idleResult.value
+                : null;
+
+        backgroundPromise.catch(() => {
+            // The background is decorative; log and continue.
+        });
 
         // Initial expression state.
         resetExpressions();
@@ -1756,11 +1878,13 @@
         // Show the finished scene only after everything above is ready.
         showRenderer();
 
-        // Play Greeting once.
-        playAnimationClip(greetingAnimationClip, {
-            loop: false,
-            fadeDuration: 0
-        });
+        // Play Greeting once (when its clip could be loaded).
+        if (greetingAnimationClip) {
+            playAnimationClip(greetingAnimationClip, {
+                loop: false,
+                fadeDuration: 0
+            });
+        }
 
         // Start natural blinking after the model becomes visible.
         startNaturalBlink();
@@ -1808,8 +1932,23 @@
                 error
             );
 
-            // Leave the loading screen visible if startup fails.
-            // This prevents a partially loaded model from appearing.
+            // A model load failure already showed its own error box.
+            // For any other startup error, report it on screen too so
+            // the user never sees a spinner without an explanation.
+            const spinner =
+                document.querySelector(
+                    '#loading-screen .loading-spinner'
+                );
+
+            if (spinner) {
+                showLoadError(
+                    String(
+                        error && error.message
+                            ? error.message
+                            : error
+                    )
+                );
+            }
 
         }
 

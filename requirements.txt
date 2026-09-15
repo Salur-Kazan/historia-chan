@@ -1,6 +1,10 @@
+Python 3.12 and all below are downloaded to Python 3.12 environment
 PySide6
 requests
 numpy
 sounddevice
 faster-whisper
 kokoro
+Pillow
+pynput
+beautifulsoup4

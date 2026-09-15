@@ -43,9 +43,10 @@ import socket
 import base64
 import binascii
 import json
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from html import unescape
-from typing import Optional
+from typing import ClassVar, Optional
 from urllib.parse import urlparse, parse_qs
 
 import requests
@@ -158,6 +159,189 @@ class SearchResult:
     snippet: str
     rank: int = 0
 
+# ─────────────────────────────────────────────
+#  Search providers (primary API backend, Bing scraping fallback)
+# ────────────────────────────────────────────
+
+class SearchProviderError(Exception):
+    """Raised when a search-provider API call fails.
+
+    ``SafeWebTool.search()`` catches this exception to trigger the
+    "Smart Fallback" to Bing scraping (HTTP 401/403 invalid or denied
+    key, HTTP 429 rate limit, HTTP 432 plan/billing limit, network
+    errors, or missing credentials).
+    """
+
+
+class SearchProvider(ABC):
+    """Abstract base class for search-API providers.
+
+    Concrete providers (Tavily today, Brave etc. later) implement
+    ``search()`` and describe themselves via the class attributes
+    below so the UI can render provider-specific labels without
+    hard-coding any provider.
+
+    To add a new provider:
+      1. Subclass ``SearchProvider`` and set the class attributes.
+      2. Implement ``search()``; raise :class:`SearchProviderError`
+         on every API-side failure so the Bing fallback triggers.
+      3. Register it in :data:`SEARCH_PROVIDERS` below.
+    That is all that is needed for the UI combo box and the
+    fallback logic to pick it up.
+    """
+
+    #: Config value / registry key, e.g. "tavily".
+    name: ClassVar[str] = ""
+    #: Human-readable name shown in the UI combo box, e.g. "Tavily".
+    display_name: ClassVar[str] = ""
+    #: Label rendered above the API-key field, e.g. "Tavily API Key".
+    api_key_label: ClassVar[str] = ""
+    #: Placeholder text inside the API-key field.
+    api_key_placeholder: ClassVar[str] = ""
+    #: Base URL the provider calls (checked by the SSRF guard).
+    endpoint: ClassVar[str] = ""
+
+    def __init__(self, api_key: str = "", timeout: int = MAX_TIMEOUT) -> None:
+        self.api_key = api_key or ""
+        self.timeout = timeout
+
+    @abstractmethod
+    def search(
+        self,
+        query: str,
+        max_results: int = MAX_RESULTS,
+    ) -> list[SearchResult]:
+        """Search and return a list of SearchResult.
+
+        Must raise :class:`SearchProviderError` when the API call
+        fails (bad key, rate limit, network error, ...) so that
+        ``SafeWebTool.search()`` can fall back to Bing scraping.
+        """
+
+
+class TavilySearchProvider(SearchProvider):
+    """Tavily Search API provider (https://docs.tavily.com)."""
+
+    name = "tavily"
+    display_name = "Tavily"
+    api_key_label = "Tavily API Key"
+    api_key_placeholder = "Paste your Tavily API key (tvly-...)"
+    endpoint = "https://api.tavily.com/search"
+
+    def search(
+        self,
+        query: str,
+        max_results: int = MAX_RESULTS,
+    ) -> list[SearchResult]:
+        """Search via the Tavily Search API.
+
+        Raises SearchProviderError when:
+          - HTTP 401        (invalid API key)
+          - HTTP 403        (key denied / not allowed)
+          - HTTP 429        (rate limit reached)
+          - HTTP 432        (plan limit / billing error)
+          - HTTP 5xx        (Tavily server error)
+          - any network / transport error
+        so that ``SafeWebTool.search()`` can fall back to Bing scraping.
+        """
+        if not self.api_key:
+            raise SearchProviderError("tavily API key not configured")
+
+        payload = {
+            "query": query,
+            "max_results": min(max_results, 20),  # Tavily's max_results cap
+        }
+
+        # NOTE: a plain requests.post is used instead of _safe_get()
+        # because _safe_get() swallows HTTP >= 400 into None, which
+        # would hide the 401/403/429/432 status codes needed for the
+        # smart-fallback decision.
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        try:
+            resp = requests.post(
+                self.endpoint,
+                json=payload,
+                headers=headers,
+                timeout=self.timeout,
+            )
+        except requests.exceptions.RequestException as exc:
+            raise SearchProviderError(
+                f"network error contacting Tavily: {exc}"
+            ) from exc
+
+        if resp.status_code == 401:
+            raise SearchProviderError("HTTP 401: invalid Tavily API key")
+        if resp.status_code == 403:
+            raise SearchProviderError(
+                "HTTP 403: Tavily access denied (key not allowed)"
+            )
+        if resp.status_code == 429:
+            raise SearchProviderError("HTTP 429: Tavily rate limit reached")
+        if resp.status_code == 432:
+            raise SearchProviderError("HTTP 432: Tavily plan limit exceeded")
+        if resp.status_code >= 400:
+            raise SearchProviderError(
+                f"HTTP {resp.status_code} from Tavily Search API"
+            )
+
+        try:
+            data = resp.json()
+        except json.JSONDecodeError as exc:
+            raise SearchProviderError(
+                f"invalid JSON from Tavily API: {exc}"
+            ) from exc
+
+        results: list[SearchResult] = []
+        for i, item in enumerate(data.get("results", []), start=1):
+            url = item.get("url", "")
+            if not url:
+                continue
+            results.append(SearchResult(
+                title=unescape(item.get("title", "")),
+                url=url,
+                snippet=unescape(item.get("content", "")),
+                rank=i,
+            ))
+            if len(results) >= max_results:
+                break
+        return results
+
+
+# Registry of available providers, keyed by their ``name``.
+# Adding a provider here is what makes it selectable in the UI
+# combo box (see llm/__init__.py and ui/chat_window.py).
+SEARCH_PROVIDERS: dict[str, type[SearchProvider]] = {
+    cls.name: cls
+    for cls in (
+        TavilySearchProvider,
+    )
+}
+
+
+def get_available_search_providers() -> list[str]:
+    """Ordered provider keys, used to fill the UI combo box."""
+    return list(SEARCH_PROVIDERS.keys())
+
+
+def build_search_provider(
+    name: str,
+    api_key: str = "",
+    timeout: int = MAX_TIMEOUT,
+) -> Optional[SearchProvider]:
+    """Instantiate a registered provider by key.
+
+    Returns None when the key is unknown, so callers can fall back
+    to Bing scraping instead of crashing.
+    """
+    cls = SEARCH_PROVIDERS.get((name or "").strip().lower())
+    if cls is None:
+        return None
+    return cls(api_key=api_key, timeout=timeout)
 
 @dataclass
 class PageContent:
@@ -195,19 +379,105 @@ class SafeWebTool:
         self,
         timeout: int = MAX_TIMEOUT,
         max_content_length: int = MAX_CONTENT_LENGTH,
-        user_agent: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        user_agent: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+        use_search_api: bool = False,
+        search_provider: str = "tavily",
+        search_api_key: str = "",
     ) -> None:
         self.timeout = timeout
         self.max_content_length = max_content_length
         self.user_agent = user_agent
-        # Intentionally NO requests.Session → no cookie jar, no keep-alive,
+        # Dual-mode search configuration (provider API primary,
+        # Bing scraping fallback).  The provider key must match one of
+        # the keys in SEARCH_PROVIDERS (e.g. "tavily").
+        self.use_search_api = use_search_api
+        self.search_provider = search_provider or ""
+        self.search_api_key = search_api_key or ""
+        # Intentionally NO requests.Session ‒ no cookie jar, no keep-alive,
         # no persistent auth.  Every call is a fresh, stateless GET.
 
     # ── public API ────────────────────────────
 
     def search(self, query: str) -> list[SearchResult]:
+        """Search the web with "Smart Fallback".
+
+        Priority logic:
+          1. ``use_search_api`` is False              -> Bing scraping.
+          2. ``use_search_api`` is True but the
+             provider is unknown or the API key is
+             empty                                    -> Bing scraping.
+          3. Try the selected search-provider API
+             (e.g. Tavily); on HTTP 401/403 (invalid
+             or denied key), HTTP 429 (rate limit),
+             HTTP 432 (plan limit), or any network
+             error                                    -> Bing scraping
+             (with a logged warning).
+
+        Returns a list of SearchResult (title, url, snippet).
+        """
+        query = _clean_query(query)
+        if not query:
+            return []
+
+        if not self.use_search_api:
+            logger.debug("search: search API disabled, using Bing scraping")
+            return self._search_bing_scraping(query)
+
+        provider = build_search_provider(
+            self.search_provider,
+            self.search_api_key,
+            self.timeout,
+        )
+        if provider is None:
+            logger.warning(
+                "Search API is enabled but provider %r is not available; "
+                "falling back to Bing scraping.",
+                self.search_provider,
+            )
+            return self._search_bing_scraping(query)
+
+        if not provider.api_key:
+            logger.warning(
+                "Search API is enabled but no API key is set for %s; "
+                "falling back to Bing scraping.",
+                provider.display_name or provider.name,
+            )
+            return self._search_bing_scraping(query)
+
+        # Keep the tool's SSRF guard even for the provider API endpoint.
+        if provider.endpoint and not self._validate_url(provider.endpoint):
+            logger.warning(
+                "%s endpoint failed the safety validation; falling back "
+                "to Bing scraping.",
+                provider.name,
+            )
+            return self._search_bing_scraping(query)
+
+        try:
+            return provider.search(query, MAX_RESULTS)
+        except SearchProviderError as exc:
+            logger.warning(
+                "%s search failed (%s); falling back to Bing scraping.",
+                provider.display_name or provider.name,
+                exc,
+            )
+            return self._search_bing_scraping(query)
+        except Exception as exc:
+            # Last-resort guard so an unexpected Google-side error can
+            # never crash the agent loop (same invariant as before).
+            logger.warning(
+                "Unexpected error in Google search (%s); falling back to "
+                "Bing scraping.",
+                exc,
+            )
+            return self._search_bing_scraping(query)
+
+    # ── Bing scraping (fallback) ──
+
+    def _search_bing_scraping(self, query: str) -> list[SearchResult]:
         """Search the web via Bing (no API key needed).
 
+        This is the original scraping logic, moved here unchanged.
         Returns a list of SearchResult (title, url, snippet).
         """
         query = _clean_query(query)

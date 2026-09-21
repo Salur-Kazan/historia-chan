@@ -1,25 +1,25 @@
 # Historia-chan
 
-Historia-chan is a local AI VTuber/chat companion. It connects a local llama.cpp chat model to the Historia avatar, voice input/output, and a persistent SQLite memory system.
+Historia-chan is a local AI VTuber/chat companion. It connects a local llama.cpp chat model to the Historia avatar, voice input/output, screenshot vision, 
 
 ## Current structure
 - `ui/` — PySide6 application and VTuber viewer integration.
-- `llm/` — llama.cpp client and automatic memory manager.
+- `llm/` — llm related connections like llama.cpp, web search tool.
 - `speech/` — faster-whisper STT and Kokoro TTS.
 - `avatar/` — Historia character definition files.
-- `memory/` — SQLite databases created automatically at runtime.
+- `memory/` — SQLite databases created automatically at runtime that is planned to add.
 - `assets/` — models, animations, and other graphical assets.
 - `vision/` — screenshot vision pipeline (images ‣ multimodal LLM messages).
-- `tools/` — helper scripts (`input_read.py` reads clipboard screenshots globally).
+- `tools/` — helper scripts.
 - `config/` — app options, loaded at runtime.
 
 ## Screenshot vision
 
 Historia can read screenshots captured while it is running in the background,
-for example with Lightshot:
+it is advised to use an app to take screenshot of the designated area so llm
+will not get confused reading other things. For example with Lightshot:
 
-1. Press the screenshot hotkey (default: `Insert`). Lightshot starts and you
-   select the area.
+1. Press the screenshot hotkey. Lightshot starts and you select the area.
 2. When Lightshot copies the capture to the clipboard, Historia picks it up
    automatically and asks the multimodal model about it.
 3. The reply is spoken and shown in the chat like a normal message.
@@ -28,8 +28,7 @@ for example with Lightshot:
   file), otherwise image messages will fail.
 - Options tab ‣ System Options: enable/disable screenshot vision, change the
   hotkey (pynput syntax, e.g. `<insert>`, `<a>`, `<f8>`, `<ctrl>+<shift>+<s>`), or
-  enable plain clipboard polling (any copied image is picked up, not only
-  Lightshot captures).
+  enable plain clipboard polling (any copied image is picked up).
 - The "Screenshot" button sends whatever image is currently on the clipboard.
 - Instructions written in the Chat Instructions panel are included for
   screenshot messages too, so you can steer how Historia answers images
@@ -38,8 +37,19 @@ for example with Lightshot:
 The vision pipeline (`vision/`) is generic: math problems, documents, code,
 UI captures, photos, anything in the image works through the same path.
 
+## Web Search
+
+Historia can search the internet when search for the internet is needed for an information it doesn't know. It uses Bing's scraping as default, at the options you can change this to Tavily if you enter an API. Currently only Tavily is supported.
+
+## Speech
+The voice button records microphone input, transcribes it with faster-whisper, and sends the transcript as a chat message. Historia replies can be spoken with Kokoro.
+
+## 3D avatar
+The Model tab runs the local viewer and displays the Historia VRM model with the configured animations, expressions, background, and HUD overlay.
+
+# Planned Things To Add
 ## Memory system
-Memory is automatic; there is no Save Chat button.
+Memories will saved to Historia automatically.
 
 ### Long-term memory
 After every completed user/Historia turn, the lightweight memory LLM checks only that new turn for information worth keeping across chats. It can add, update, or remove durable memories using these categories:
@@ -63,8 +73,9 @@ Pressing **Reset Chat** ends the current session. The app creates a concise prev
 ## LLM roles
 The main chat model and memory model are intentionally separate. A stronger model can handle natural conversation while a small deterministic/JSON-oriented model handles memory extraction. This keeps the memory prompt small and the memory workload asynchronous so it does not block the chat UI.
 
-## Speech
-The voice button records microphone input, transcribes it with faster-whisper, and sends the transcript as a chat message. Historia replies can be spoken with Kokoro.
+## Expressions and animations
+Historia's model do expressions according to the chat mood at model screen. It smiles, laughs, smirks, becomes angry, becomes sad and this shows on her face. To make this interactions better, Historia supports this expressions with animations to show emotions better to user.
 
-## 3D avatar
-The Model tab runs the local viewer and displays the Historia VRM model with the configured animations, expressions, background, and HUD overlay.
+## Learning
+
+When a task is given to Historia, like playing a game with user, it will learn playing that game if it doesn't know anything about it and train itself in the process.

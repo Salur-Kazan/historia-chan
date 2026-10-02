@@ -15,6 +15,9 @@ Main things used:
 - For speech-to-text faster-whisper is used
 - For text-to-speech Kokoro is used
 
+
+
+# Outdated. Will write them later.
 ## Memory behavior
 
 The memory system is event-driven and should not depend on a manual “save chat” action.

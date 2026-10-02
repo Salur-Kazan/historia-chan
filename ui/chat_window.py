@@ -58,6 +58,9 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from llm.client import LlamaCppClient
 from llm.agent import WebAgent
 from llm.safe_web_tool import SEARCH_PROVIDERS, get_available_search_providers
+from memory.store import MemoryStore
+from memory.extractor import MemoryExtractor
+from memory.worker import MemoryWorker
 from speech.stt import SpeechRecognitionWorker
 from speech.tts import KokoroTTS
 from vision.vision import (
@@ -244,6 +247,10 @@ class ChatWindow(QMainWindow):
             "vision_paste_in_chat": True,
             "vision_auto_after_generation": False,
             "vision_auto_delay_seconds": 2,
+            # Long-term memory (see the memory/ package). Ticked = new
+            # memories are stored after every completed turn. Reading
+            # the already-stored memories happens regardless.
+            "memory_enabled": True,
         }
         self.character_customization = {}
 
@@ -335,6 +342,13 @@ class ChatWindow(QMainWindow):
         self.tts.speech_started.connect(self.start_viewer_speech)
         self.tts.speech_finished.connect(self.stop_viewer_speech)
 
+        # --- Long-term memory (LanceDB, one database per category
+        # inside memory/memory_databases/) ---
+        self.memory_store = MemoryStore()
+        self.memory_extractor = MemoryExtractor(self.memory_store)
+        self._memory_worker: MemoryWorker | None = None
+        self._memory_pending_turn: tuple[str, str] | None = None
+
         self.messages: list[ChatMessage] = [
             ChatMessage("system", "You are a helpful local assistant."),
         ]
@@ -408,6 +422,41 @@ class ChatWindow(QMainWindow):
 
         self.reset_button.clicked.connect(
             self.reset_chat
+        )
+
+        # Long-term memory toggle (next to Reset Chat). Ticked =
+        # Historia stores new memories after every completed turn;
+        # unticked = she keeps reading the memories stored before,
+        # but stores nothing new.
+        self.memory_toggle = QCheckBox(
+            "Memory"
+        )
+
+        self.memory_toggle.setObjectName(
+            "memoryToggle"
+        )
+
+        self.memory_toggle.setToolTip(
+            "Long-term memory. Ticked: new memories are saved "
+            "automatically after every turn. Unticked: Historia "
+            "still reads the memories saved before, but does not "
+            "store anything new."
+        )
+
+        self.memory_toggle.setChecked(
+            bool(
+                self.system_options.get(
+                    "memory_enabled",
+                    True,
+                )
+            )
+        )
+
+        # stateChanged (not toggled): the handlers in this file compare
+        # the argument against Qt.CheckState.Checked.value (an int), and
+        # stateChanged passes that int, while toggled passes a bool.
+        self.memory_toggle.stateChanged.connect(
+            self.on_memory_toggled
         )
 
         # ============================
@@ -1228,6 +1277,10 @@ class ChatWindow(QMainWindow):
         )
 
         top_bar.addWidget(
+            self.memory_toggle
+        )
+
+        top_bar.addWidget(
             self.reset_button
         )
 
@@ -1399,6 +1452,22 @@ class ChatWindow(QMainWindow):
 
             /* CHAT INSTRUCTIONS BUTTON */
             QPushButton#instructionsButton:checked {
+                background: #282c36;
+                border: 1px solid #b8fff5;
+                color: #eafffc;
+            }
+
+            /* MEMORY TOGGLE (top bar, next to Reset Chat) */
+            QCheckBox#memoryToggle {
+                background: #1b1e26;
+                color: #eeeeee;
+                border: 1px solid #383d49;
+                border-radius: 9px;
+                padding: 8px 14px;
+                font-size: 13px;
+            }
+            QCheckBox#memoryToggle:hover { background: #282c36; }
+            QCheckBox#memoryToggle:checked {
                 background: #282c36;
                 border: 1px solid #b8fff5;
                 color: #eafffc;
@@ -1775,6 +1844,149 @@ class ChatWindow(QMainWindow):
             self._auto_vision_timer.stop()
         self._pending_screenshot = None
         self.clear_staged_image()
+
+    # ========================================================
+    # LONG-TERM MEMORY
+    # ========================================================
+
+    def on_memory_toggled(
+        self,
+        state: int,
+    ) -> None:
+        """The Memory toggle next to Reset Chat: ticked = store new
+        memories after every turn; unticked = read-only mode."""
+        self.system_options["memory_enabled"] = (
+            state == Qt.CheckState.Checked.value
+        )
+        self.save_system_options()
+
+    @staticmethod
+    def _message_text(
+        message: ChatMessage,
+    ) -> str:
+        """Plain text of a message (multimodal lists reduced to their
+        text parts)."""
+        content = message.content
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+            ]
+            return " ".join(parts)
+        return str(content or "")
+
+    def _latest_user_text(
+        self,
+    ) -> str:
+        """The text of the most recent user message, or ''."""
+        for message in reversed(self.messages):
+            if message.role == "user":
+                return self._message_text(message)
+        return ""
+
+    def _retrieve_memories(
+        self,
+        query: str,
+    ) -> str:
+        """Long-term memories relevant to ``query``, formatted as a
+        system-instruction block ('' when there is nothing to offer).
+
+        Reading the memories does NOT depend on the Memory toggle -
+        only storing new ones does.
+        """
+        if not query or not query.strip():
+            return ""
+        try:
+            memories = self.memory_store.search_all(
+                query,
+                k=3,
+                total=8,
+            )
+        except Exception as exc:
+            print(f"Memory search failed: {exc}")
+            return ""
+        if not memories:
+            return ""
+
+        lines = [
+            "Relevant long-term memories from earlier "
+            "conversations. Use them naturally when they fit; "
+            "do not announce them unless asked:"
+        ]
+        for memory in memories:
+            lines.append(
+                f"- [{memory.category}] {memory.content}"
+            )
+        return "\n".join(lines)
+
+    def _start_memory_check(
+        self,
+        user_text: str,
+        reply_text: str,
+    ) -> None:
+        """Queue one completed turn (user message + Historia reply)
+        for the background memory check."""
+        if not self.system_options.get("memory_enabled", True):
+            return
+        if not user_text.strip() and not reply_text.strip():
+            return
+
+        if (
+            self._memory_worker is not None
+            and self._memory_worker.isRunning()
+        ):
+            # One check at a time; keep only the newest turn.
+            self._memory_pending_turn = (
+                user_text,
+                reply_text,
+            )
+            return
+
+        self._run_memory_check(user_text, reply_text)
+
+    def _run_memory_check(
+        self,
+        user_text: str,
+        reply_text: str,
+    ) -> None:
+        worker = MemoryWorker(
+            self.memory_extractor,
+            user_text,
+            reply_text,
+        )
+        worker.check_done.connect(
+            self._on_memory_check_done
+        )
+        worker.failed.connect(
+            self._on_memory_check_failed
+        )
+        worker.finished.connect(
+            worker.deleteLater
+        )
+        self._memory_worker = worker
+        worker.start()
+
+    def _on_memory_check_done(
+        self,
+        summary: dict,
+    ) -> None:
+        self._memory_worker = None
+        pending = self._memory_pending_turn
+        self._memory_pending_turn = None
+        if pending is not None:
+            self._run_memory_check(*pending)
+
+    def _on_memory_check_failed(
+        self,
+        message: str,
+    ) -> None:
+        print(f"Memory check failed: {message}")
+        self._memory_worker = None
+        self._memory_pending_turn = None
 
     # ========================================================
     # CHAT INSTRUCTIONS
@@ -2317,6 +2529,24 @@ class ChatWindow(QMainWindow):
             for m in self.messages
         ]
 
+        # Long-term memory: the relevant stored memories are added as
+        # a system block so Historia can use them. This happens even
+        # when the Memory toggle is off (reading is always on; only
+        # storing depends on the toggle).
+        extra_system: list[dict] = []
+
+        memory_block = self._retrieve_memories(
+            self._latest_user_text()
+        )
+
+        if memory_block:
+            extra_system.append(
+                {
+                    "role": "system",
+                    "content": memory_block,
+                }
+            )
+
         instruction = (
             self.instructions_edit
             .toPlainText()
@@ -2324,13 +2554,15 @@ class ChatWindow(QMainWindow):
         )
 
         if instruction:
-            history_dicts.insert(
-                1,
+            extra_system.append(
                 {
                     "role": "system",
                     "content": instruction,
-                },
+                }
             )
+
+        for offset, block in enumerate(extra_system):
+            history_dicts.insert(1 + offset, block)
 
         return history_dicts
 
@@ -2775,6 +3007,23 @@ class ChatWindow(QMainWindow):
         # chat is reset).
         self._schedule_auto_screenshot()
 
+        # Long-term memory: the completed turn (the last user message
+        # plus this reply) goes to the background memory check. It
+        # runs only while the Memory toggle is ticked.
+        user_message = next(
+            (
+                m
+                for m in reversed(self.messages)
+                if m.role == "user"
+            ),
+            None,
+        )
+        if user_message is not None:
+            self._start_memory_check(
+                self._message_text(user_message),
+                reply,
+            )
+
     # ========================================================
     # ERROR
     # ========================================================
@@ -2865,6 +3114,17 @@ class ChatWindow(QMainWindow):
             self.worker.requestInterruption()
 
             self.worker.wait(
+                2000
+            )
+
+        if (
+            self._memory_worker is not None
+            and self._memory_worker.isRunning()
+        ):
+
+            self._memory_worker.requestInterruption()
+
+            self._memory_worker.wait(
                 2000
             )
 

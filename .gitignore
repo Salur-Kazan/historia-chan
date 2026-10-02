@@ -1,2 +1,11 @@
 config/system_options.json
 config/character_customization.json
+memory/memory_databases/
+/memory/__pycache__
+/llm/__pycache__
+/speech/__pycache__
+/tools/__pycache__
+/vision/__pycache__
+__pycache__
+.vscode
+/ui/__pycache__

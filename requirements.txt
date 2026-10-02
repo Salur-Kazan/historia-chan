@@ -8,3 +8,4 @@ kokoro
 Pillow
 pynput
 beautifulsoup4
+lancedb

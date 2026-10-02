@@ -7,7 +7,7 @@ Historia-chan is a local AI VTuber/chat companion. It connects a local llama.cpp
 - `llm/` — llm related connections like llama.cpp, web search tool.
 - `speech/` — faster-whisper STT and Kokoro TTS.
 - `avatar/` — Historia character definition files.
-- `memory/` — SQLite databases created automatically at runtime that is planned to add.
+- `memory/` — LanceDB long-term memory (one database folder per category inside `memory/memory_databases/`), created automatically at runtime.
 - `assets/` — models, animations, and other graphical assets.
 - `vision/` — screenshot vision pipeline (images ‣ multimodal LLM messages).
 - `tools/` — helper scripts.

@@ -14,7 +14,7 @@ import requests
 class LlamaCppConfig:
     base_url: str = os.environ.get(
         "LLAMACPP_BASE_URL",
-        "http://127.0.0.1:8080",
+        "http://127.0.0.1:8080/v1",
     )
 
     model: str = os.environ.get(

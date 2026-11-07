@@ -9,3 +9,13 @@ memory/memory_databases/
 __pycache__
 .vscode
 /ui/__pycache__
+discord_bot.py
+
+# Android build artifacts (android/build.py works in ~/Android/work/historiachan)
+/buildozer.spec
+/pysidedeploy.spec
+/deployment/
+/.buildozer/
+/bin/
+*.apk
+*.aab

@@ -79,3 +79,14 @@ Historia's model do expressions according to the chat mood at model screen. It s
 ## Learning
 
 When a task is given to Historia, like playing a game with user, it will learn playing that game if it doesn't know anything about it and train itself in the process.
+
+## Android Port
+
+The app has an Android port built with PySide6. The Android UI lives in
+`ui/android_chat_window.py` and `main.py` picks it automatically on
+Android (the desktop app is untouched). Chat, web search, chat
+instructions and character customization work; TTS, STT, screenshot
+vision, the 3D model tab and the LanceDB memory are not available on
+Android yet (they stay in the UI and report "not available"). See
+`README-android.md` for what is supported and how to build the APK
+(`python android/build.py`).

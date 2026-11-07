@@ -50,7 +50,18 @@ from typing import ClassVar, Optional
 from urllib.parse import urlparse, parse_qs
 
 import requests
-from bs4 import BeautifulSoup, Comment
+
+try:
+    # Not bundled in the Android APK: only the Bing scraping, YouTube and
+    # page-reading paths need it, and they are reported as unavailable there
+    # instead of breaking the import of this module (web search itself is a
+    # desktop-only feature of the phone build).
+    from bs4 import BeautifulSoup, Comment
+    BS4_AVAILABLE = True
+except ImportError:
+    BeautifulSoup = None
+    Comment = None
+    BS4_AVAILABLE = False
 
 logger = logging.getLogger("safe_web_tool")
 

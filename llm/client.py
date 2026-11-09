@@ -271,6 +271,7 @@ class LlamaCppClient:
         self,
         messages: Iterable[dict[str, str]],
         include_tools: bool = False,
+        extra_guideline: str | None = None,
     ) -> list[dict[str, str]]:
         """Add the active character's definition to the system prompt."""
         original_messages = list(messages)
@@ -300,6 +301,11 @@ class LlamaCppClient:
         # instructions instead of relying on the API's `tools` field.
         if include_tools:
             combined_system += "\n\n" + TOOL_CALL_FORMAT_INSTRUCTION
+
+            # A subsystem (Minecraft, later ones) can add its own rules right
+            # after the shared ones. Empty/None means nothing was registered.
+            if extra_guideline:
+                combined_system += "\n\n" + str(extra_guideline).strip()
 
         return [
             {"role": "system", "content": combined_system},
@@ -386,6 +392,7 @@ class LlamaCppClient:
         self,
         messages: list[dict],
         tools: list[dict] | None = None,
+        extra_guideline: str | None = None,
     ) -> dict:
         """Send messages to the LLM with tool instructions in the system prompt.
 
@@ -395,7 +402,11 @@ class LlamaCppClient:
         """
         payload: dict = {
             "model": self.config.model,
-            "messages": self._build_messages(messages, include_tools=True),
+            "messages": self._build_messages(
+                messages,
+                include_tools=True,
+                extra_guideline=extra_guideline,
+            ),
             "temperature": 0.1,  # Low temp = deterministic tool calls
             "stream": False,
         }

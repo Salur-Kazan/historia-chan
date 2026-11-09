@@ -21,6 +21,12 @@ logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROUNDS = 8
 
+#: Tools owned by this agent, as opposed to the extra ones other subsystems
+#: register (see WebAgent.set_extra_tools).
+_WEB_TOOL_NAMES: frozenset[str] = frozenset(
+    schema["function"]["name"] for schema in get_tool_schemas()
+)
+
 
 # ──────────────────────────────────────────────────────────────
 # RECOVERY & CLEANUP HELPERS
@@ -198,12 +204,62 @@ _SEARCH_PROMISE_PATTERNS = re.compile(
 # ──────────────────────────────────────────────────────────────
 
 class WebAgent:
-    """A safe, read-only web agent built on top of LlamaCppClient."""
+    """A safe, read-only web agent built on top of LlamaCppClient.
+
+    ``extra_*`` is how a feature outside ``llm/`` adds its own tools without
+    this class knowing anything about them (Minecraft does it in
+    gaming/minecraft/tools.py). They are only advertised to the model while
+    the feature is live, so an unavailable feature is never suggested.
+    """
 
     def __init__(self, config: LlamaCppConfig | None = None) -> None:
         self.client = LlamaCppClient(config=config)
         self.web = SafeWebTool()
         self.tools = get_tool_schemas()
+
+        self.extra_tools: list[dict] = []
+        self.extra_guideline: str = ""
+        self.extra_dispatch = None
+
+    # ========================================================
+    # Extra tools (installed by other subsystems)
+    # ========================================================
+
+    def set_extra_tools(
+        self,
+        tools: list[dict] | None,
+        dispatcher,
+        guideline: str = "",
+    ) -> None:
+        """Register (or clear) tools that are not the web tools.
+
+        Pass ``None``/``[]`` to remove them again.
+        """
+        self.extra_tools = list(tools or [])
+        self.extra_dispatch = dispatcher if self.extra_tools else None
+        self.extra_guideline = str(guideline or "") if self.extra_tools else ""
+
+    def _all_tools(self) -> list[dict]:
+        return self.tools + self.extra_tools
+
+    def _call_tools(self, messages: list[dict]):
+        return self.client.chat_with_tools(
+            messages,
+            self._all_tools(),
+            extra_guideline=self.extra_guideline,
+        )
+
+    def _run_tool(self, name: str, args: dict) -> str:
+        """Web tools stay in this class; anything else goes to the extra
+        dispatcher."""
+        if self.extra_dispatch is not None and name not in _WEB_TOOL_NAMES:
+            try:
+                return self.extra_dispatch(name, args)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("  [extra tool] %s failed", name)
+                return f"Tool {name} failed: {exc}"
+
+        return dispatch(self.web, name, args)
 
     def ask(self, messages: list[dict[str, str]]) -> str:
         """Send messages to the LLM. Now accepts full history."""
@@ -212,7 +268,7 @@ class WebAgent:
         for round_num in range(MAX_TOOL_ROUNDS):
             logger.debug("=== Agent round %d ===", round_num + 1)
 
-            raw = self.client.chat_with_tools(messages, self.tools)
+            raw = self._call_tools(messages)
             choice = raw["choices"][0]
             assistant_msg = choice["message"]
 
@@ -286,7 +342,7 @@ class WebAgent:
                     args = {}
 
                 logger.info("  → EXECUTING: %s(%s)", name, args)
-                result_text = dispatch(self.web, name, args)
+                result_text = self._run_tool(name, args)
                 logger.info("  ← Result (%d chars): %s", len(result_text), result_text[:200])
 
                 messages.append({
@@ -300,7 +356,7 @@ class WebAgent:
             "role": "user",
             "content": "Give your final answer now based on what you gathered.",
         })
-        raw = self.client.chat_with_tools(messages, self.tools)
+        raw = self._call_tools(messages)
         return _strip_tool_markup((raw["choices"][0]["message"].get("content") or "").strip())
 
     def ask_stream(self, messages: list[dict[str, str]]):
@@ -308,7 +364,7 @@ class WebAgent:
         nudge_count = 0
 
         for round_num in range(MAX_TOOL_ROUNDS):
-            raw = self.client.chat_with_tools(messages, self.tools)
+            raw = self._call_tools(messages)
             choice = raw["choices"][0]
             assistant_msg = choice["message"]
 
@@ -369,7 +425,7 @@ class WebAgent:
                 except (json.JSONDecodeError, TypeError):
                     args = {}
 
-                result_text = dispatch(self.web, name, args)
+                result_text = self._run_tool(name, args)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
@@ -377,7 +433,7 @@ class WebAgent:
                 })
 
         messages.append({"role": "user", "content": "Give your final answer now."})
-        raw = self.client.chat_with_tools(messages, self.tools)
+        raw = self._call_tools(messages)
         final_content = raw["choices"][0]["message"].get("content") or ""
         cleaned_final = _strip_tool_markup(final_content)
         for token in cleaned_final:

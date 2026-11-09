@@ -8,6 +8,11 @@ memory/memory_databases/
 /vision/__pycache__
 __pycache__
 .vscode
+
+# Minecraft (mindcraft-ce bridge): generated settings/profile for mindcraft,
+# rebuilt on every launch from gaming/minecraft/mindcraft/*.json
+config/minecraft_options.json
+gaming/minecraft/.runtime/
 /ui/__pycache__
 discord_bot.py
 

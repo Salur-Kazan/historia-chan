@@ -1,0 +1,42 @@
+{
+  "_comment": "Template. The launcher (bridge_client.js) copies this to .runtime/overrides.json, replaces __HISTORIA_MINECRAFT__ with the absolute path of gaming/minecraft, and hands it to mindcraft through the SETTINGS_PATH environment variable. mindcraft's own settings.js is never modified.",
+
+  "host": "127.0.0.1",
+  "port": 55916,
+  "auth": "offline",
+
+  "host_mindserver": true,
+  "mindserver_host": "localhost",
+  "mindserver_port": 8081,
+
+  "base_profile": "./profiles/defaults/_default.json",
+  "profiles": [
+    "__HISTORIA_MINECRAFT__/mindcraft/historia.json"
+  ],
+
+  "load_memory": false,
+  "init_message": "",
+  "only_chat_with": [],
+
+  "language": "en",
+  "show_bot_views": false,
+
+  "max_messages": 12,
+  "num_examples": 2,
+  "max_commands": 0,
+
+  "verbose_commands": true,
+  "narrate_behavior": true,
+  "chat_bot_messages": false,
+
+  "speak": false,
+  "stt_transcription": false,
+
+  "log_normal_data": false,
+  "log_reasoning_data": false,
+  "log_vision_data": false,
+
+  "plugins": [
+    "HistoriaCraft"
+  ]
+}

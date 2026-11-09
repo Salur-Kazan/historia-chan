@@ -2,6 +2,27 @@
 
 Historia-chan is a local AI VTuber/chat companion. It connects a local llama.cpp chat model to the Historia avatar, voice input/output, screenshot vision, 
 
+## Running it
+
+```
+python3.12 main.py
+```
+
+The desktop dependencies are installed for **Python 3.12** (`requirements.txt`
+says so); starting the app with another interpreter is the most common way to
+break it, and `main.py` then prints which interpreter it found and which one to
+use instead of failing deep inside the memory imports. A virtualenv does not
+see `~/.local/lib/python3.12/site-packages`, so either run the plain
+interpreter or install `requirements.txt` inside the venv.
+
+The desktop client asks the server for the model name **`local-model`**
+(`llm/client.py`; only the env vars `LLAMACPP_MODEL` / `LLAMACPP_BASE_URL`
+change that, `config/system_options.json` is read by the Android client only). If
+your server answers `model_not_found`, give it that name instead of editing the
+app: llama.cpp takes `-a local-model`, and a PolyStrata run config takes
+`"aliases": ["local-model"]` as a top-level key (an alias you add by hand survives
+another `setup.py` run, since it is not one of setup's own keys).
+
 ## Current structure
 - `ui/` — PySide6 application and VTuber viewer integration.
 - `llm/` — llm related connections like llama.cpp, web search tool.
@@ -11,6 +32,8 @@ Historia-chan is a local AI VTuber/chat companion. It connects a local llama.cpp
 - `assets/` — models, animations, and other graphical assets.
 - `vision/` — screenshot vision pipeline (images ‣ multimodal LLM messages).
 - `tools/` — helper scripts.
+- `gaming/` — games Historia can play with the user (`minecraft/` drives a
+  mindcraft-ce body; see `gaming/minecraft/README.md`).
 - `config/` — app options, loaded at runtime.
 
 ## Screenshot vision
@@ -46,6 +69,45 @@ The voice button records microphone input, transcribes it with faster-whisper, a
 
 ## 3D avatar
 The Model tab runs the local viewer and displays the Historia VRM model with the configured animations, expressions, background, and HUD overlay.
+
+## Playing Minecraft
+The Gaming tab (next to Chat / Model / Options) has a **Minecraft** panel.
+Launching it starts mindcraft-ce (downloaded separately, `npm install`
+already run) and gives Historia a mineflayer body in your LAN world. You
+talk to Historia in the chat box or inside Minecraft; her model answers and
+emits mindcraft commands (`!followPlayer("You", 4)`,
+`!collectBlocks("oak_log", 10)`) which the body carries out directly — mindcraft's
+own LLM loop is switched off (`max_commands: 0`), so the same model that chats
+is the one that plays. World state comes back as text (`!stats`,
+`!nearbyBlocks`, `!entities`, `!inventory`) and stays where it belongs:
+Historia reads it as the tool's answer, the Gaming tab log shows it, the
+chat panel does not, and the plugin keeps it out of Minecraft's own chat
+as well. Her own reply goes the other way — the sentence she typed in the
+chat is said inside the world too, through `!historiaSay`, so the body is
+never silent while she talks about what it just did. Game lines are spoken
+by Kokoro and the avatar reacts.
+
+Nothing is started until a Minecraft world answers on the LAN port, and the
+whole process tree closes with the app. Only one file is ever written inside
+the mindcraft folder (the `HistoriaCraft` plugin); its profile and settings
+reach mindcraft through `SETTINGS_PATH`, so mindcraft's own files stay
+untouched. Options live in `config/minecraft_options.json`. See
+`gaming/minecraft/README.md` for the port map, the command reference, the
+checklist (`python -m gaming.minecraft.selftest`) and troubleshooting.
+
+The body wears `gaming/minecraft/Historiaskin.png`: the plugin asks the game with
+`/skin set upload classic <that path>`, which Fabric Tailor opens from your own
+disk - you host nothing, though a sandboxed launcher gets a copy inside its own
+data folder first, since it cannot see the rest of your home - and only an
+instance running Fabric Tailor plus Fabric API answers it, so the skin stays
+default anywhere else. Minecraft has no indicator on the chat page at all — its whole
+state lives in the Gaming tab: her words in the world, the result numbers
+and any real problem (a kick, a rejected command, mindcraft stopping) are
+this tab's business, and the chat looks the same whether or not a
+world is open. `persona_notice` and the "be brief in a game" rule are what
+keep her sentences in the world short; see
+`gaming/minecraft/README.md` for both prompt blocks and what each one costs
+per request.
 
 # Planned Things To Add
 ## Memory system

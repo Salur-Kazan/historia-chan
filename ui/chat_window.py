@@ -4,6 +4,7 @@ import base64
 import functools
 import http.server
 import json
+import time
 import shutil
 import socketserver
 import threading
@@ -34,6 +35,7 @@ from PySide6.QtGui import (
 
 from PySide6.QtWidgets import (
     QApplication,
+    QGridLayout,
     QComboBox,
     QHBoxLayout,
     QFileDialog,
@@ -72,6 +74,15 @@ from vision.vision import (
 )
 from vision.bridge import ScreenshotWatcherBridge
 from tools.input_read import grab_full_screen, read_clipboard_image
+
+from gaming.minecraft import prompt as minecraft_prompt
+from gaming.minecraft import tools as minecraft_tools
+from gaming.minecraft.options import (
+    load_minecraft_options,
+    save_minecraft_options,
+)
+from gaming.minecraft.skin import SKIN_MODELS, normalize_model
+from gaming.minecraft.qt_bridge import MinecraftSession
 
 
 # ============================================================
@@ -316,6 +327,10 @@ class ChatWindow(QMainWindow):
         )
         self._pending_screenshot = None
 
+        # A line typed inside Minecraft still needs a reply; it is queued
+        # here while Historia is busy (see _queue_game_turn).
+        self._pending_game_turn = False
+
         # Image staged above the chat input by a Ctrl + V paste
         # (option 2): the user can send it as-is or with a message.
         self._staged_image = None
@@ -354,6 +369,35 @@ class ChatWindow(QMainWindow):
         ]
 
         self.worker: ChatWorker | None = None
+
+        # --- Minecraft (mindcraft-ce bridge) -------------------------
+        # Desktop only: the Android UI never imports gaming/, and nothing
+        # is spawned until the Gaming tab asks for it. See
+        # gaming/minecraft/ for how the body is driven.
+        self.minecraft_options_file = self.config_dir / "minecraft_options.json"
+        self.minecraft_options = load_minecraft_options(self.minecraft_options_file)
+        self.minecraft = MinecraftSession(self.minecraft_options)
+
+        # Lines the user typed here, so the same line arriving from inside
+        # the game is not displayed twice (both inputs are accepted).
+        self._minecraft_local_said: list[tuple[str, float]] = []
+
+        # The same idea on the other side: sentences Historia already had
+        # spoken in the game by her own minecraft_say call, so the automatic
+        # mirror of her reply does not say them a second time.
+        self._minecraft_game_said: list[tuple[str, float]] = []
+        self._game_said_this_turn = False
+
+        self.minecraft.player_said.connect(self.handle_player_game_message)
+        self.minecraft.game_message.connect(self.handle_game_message)
+        self.minecraft.game_result.connect(self.handle_game_result)
+        self.minecraft.bothered.connect(self.handle_game_problem)
+        self.minecraft.noticed.connect(self.handle_game_notice)
+        self.minecraft.status_changed.connect(self.handle_game_status)
+        self.minecraft.state_changed.connect(self.handle_game_state)
+        self.minecraft.console_line.connect(self.handle_game_console)
+        self.minecraft.launch_report.connect(self.handle_launch_report)
+        self.minecraft.closed.connect(self.handle_game_closed)
 
         self.voice_worker = None
 
@@ -595,14 +639,17 @@ class ChatWindow(QMainWindow):
         self.chat_tab_button = QPushButton("Chat")
         self.model_tab_button = QPushButton("Model")
         self.options_tab_button = QPushButton("Options")
+        self.gaming_tab_button = QPushButton("Gaming")
 
         self.chat_tab_button.setObjectName("tabButton")
         self.model_tab_button.setObjectName("tabButton")
         self.options_tab_button.setObjectName("tabButton")
+        self.gaming_tab_button.setObjectName("tabButton")
 
         self.chat_tab_button.clicked.connect(lambda: self.switch_page(0))
         self.model_tab_button.clicked.connect(lambda: self.switch_page(1))
         self.options_tab_button.clicked.connect(lambda: self.switch_page(2))
+        self.gaming_tab_button.clicked.connect(lambda: self.switch_page(3))
 
         self.pages = QStackedWidget()
 
@@ -623,6 +670,9 @@ class ChatWindow(QMainWindow):
             10
         )
 
+        # Nothing about Minecraft is shown here: the body's state belongs to
+        # the Gaming tab, and the chat page stays the same whether or not a
+        # world is open.
         chat_layout.addWidget(
             self.chat_view,
             1,
@@ -1261,6 +1311,264 @@ class ChatWindow(QMainWindow):
         options_layout.addWidget(self.options_tabs)
         self.pages.addWidget(self.options_page)
 
+        # ====================================================
+        # GAMING PAGE (page 3)
+        # A game becomes a sub-tab here, so the Gaming tab can
+        # hold more than Minecraft later without new top-level
+        # buttons.
+        # ====================================================
+        self.gaming_page = QWidget()
+        gaming_layout = QVBoxLayout(self.gaming_page)
+        gaming_layout.setContentsMargins(10, 10, 10, 10)
+        gaming_layout.setSpacing(8)
+
+        self.gaming_tabs = QTabWidget()
+
+        # --- Sub-panel: Minecraft ---
+        self.minecraft_panel = QWidget()
+        mc_layout = QVBoxLayout(self.minecraft_panel)
+        mc_layout.setSpacing(8)
+
+        self.minecraft_status_label = QLabel("Minecraft: off")
+        self.minecraft_status_label.setObjectName("gamingStatus")
+        self.minecraft_status_label.setWordWrap(True)
+        mc_layout.addWidget(self.minecraft_status_label)
+
+        self.minecraft_hud_label = QLabel("")
+        self.minecraft_hud_label.setObjectName("gamingHud")
+        self.minecraft_hud_label.setWordWrap(True)
+        mc_layout.addWidget(self.minecraft_hud_label)
+
+        launch_row = QHBoxLayout()
+        launch_row.setSpacing(8)
+
+        self.minecraft_launch_button = QPushButton("Launch Minecraft")
+        self.minecraft_launch_button.clicked.connect(self.launch_minecraft)
+
+        self.minecraft_close_button = QPushButton("Close Minecraft")
+        self.minecraft_close_button.clicked.connect(self.close_minecraft)
+        self.minecraft_close_button.setEnabled(False)
+
+        launch_row.addWidget(self.minecraft_launch_button)
+        launch_row.addWidget(self.minecraft_close_button)
+        launch_row.addStretch(1)
+        mc_layout.addLayout(launch_row)
+
+        self.minecraft_enable_checkbox = QCheckBox("Enable the Minecraft bridge")
+        self.minecraft_enable_checkbox.setChecked(
+            bool(self.minecraft_options.get("minecraft_enabled", False))
+        )
+        self.minecraft_enable_checkbox.stateChanged.connect(self.on_minecraft_enabled_toggled)
+        mc_layout.addWidget(self.minecraft_enable_checkbox)
+
+        mc_fields = QGridLayout()
+        mc_fields.setHorizontalSpacing(8)
+        mc_fields.setVerticalSpacing(4)
+
+        mc_fields.addWidget(QLabel("mindcraft folder"), 0, 0)
+        self.mindcraft_dir_edit = QLineEdit(str(self.minecraft_options.get("mindcraft_dir", "")))
+        self.mindcraft_dir_edit.setPlaceholderText("/path/to/mindcraft")
+        mc_fields.addWidget(self.mindcraft_dir_edit, 0, 1)
+        self.mindcraft_dir_browse_button = QPushButton("Browse...")
+        self.mindcraft_dir_browse_button.clicked.connect(self.browse_mindcraft_dir)
+        mc_fields.addWidget(self.mindcraft_dir_browse_button, 0, 2)
+
+        mc_fields.addWidget(QLabel("Minecraft server"), 1, 0)
+        self.minecraft_host_edit = QLineEdit(str(self.minecraft_options.get("minecraft_host", "127.0.0.1")))
+        mc_fields.addWidget(self.minecraft_host_edit, 1, 1)
+        self.minecraft_port_spin = QSpinBox()
+        self.minecraft_port_spin.setMinimum(1)
+        self.minecraft_port_spin.setMaximum(65535)
+        self.minecraft_port_spin.setValue(int(self.minecraft_options.get("minecraft_port", 55916)))
+        self.minecraft_port_spin.setToolTip("the port your world is open to LAN on")
+        mc_fields.addWidget(self.minecraft_port_spin, 1, 2)
+
+        mc_fields.addWidget(QLabel("mindserver port"), 2, 0)
+        self.mindserver_port_spin = QSpinBox()
+        self.mindserver_port_spin.setMinimum(1)
+        self.mindserver_port_spin.setMaximum(65535)
+        self.mindserver_port_spin.setValue(int(self.minecraft_options.get("mindserver_port", 8081)))
+        mc_fields.addWidget(self.mindserver_port_spin, 2, 1)
+
+        mc_fields.addWidget(QLabel("bot name / your in-game name"), 3, 0)
+        self.bot_name_edit = QLineEdit(str(self.minecraft_options.get("bot_name", "Historia")))
+        self.bot_name_edit.setPlaceholderText("Historia")
+        mc_fields.addWidget(self.bot_name_edit, 3, 1)
+        self.player_name_edit = QLineEdit(str(self.minecraft_options.get("player_name", "")))
+        self.player_name_edit.setPlaceholderText("learned from the game if empty")
+        mc_fields.addWidget(self.player_name_edit, 3, 2)
+
+        mc_fields.addWidget(QLabel("result wait"), 4, 0)
+        self.result_timeout_spin = QSpinBox()
+        self.result_timeout_spin.setMinimum(2)
+        self.result_timeout_spin.setMaximum(600)
+        self.result_timeout_spin.setValue(int(self.minecraft_options.get("result_timeout_seconds", 25)))
+        self.result_timeout_spin.setSuffix(" s")
+        mc_fields.addWidget(self.result_timeout_spin, 4, 1)
+
+        mc_fields.addWidget(QLabel("skin file"), 5, 0)
+        self.minecraft_skin_edit = QLineEdit(
+            str(self.minecraft_options.get("minecraft_skin_file", ""))
+        )
+        self.minecraft_skin_edit.setPlaceholderText("gaming/minecraft/Historiaskin.png")
+        self.minecraft_skin_edit.setToolTip(
+            "The PNG the body asks the game to wear (64x64 or 64x32). The mod opens\n"
+            "this path on the machine that hosts the world: no link, no hosting."
+        )
+        mc_fields.addWidget(self.minecraft_skin_edit, 5, 1)
+        self.minecraft_skin_browse_button = QPushButton("Skin file...")
+        self.minecraft_skin_browse_button.clicked.connect(self.browse_minecraft_skin_file)
+        mc_fields.addWidget(self.minecraft_skin_browse_button, 5, 2)
+
+        mc_fields.addWidget(QLabel("skin link instead of a file"), 6, 0)
+        self.minecraft_skin_url_edit = QLineEdit(
+            str(self.minecraft_options.get("minecraft_skin_url", ""))
+        )
+        self.minecraft_skin_url_edit.setPlaceholderText("https://…/Historiaskin.png")
+        self.minecraft_skin_url_edit.setToolTip(
+            "Wins over the local file, but the link is opened by api.mineskin.org,\n"
+            "not by Minecraft — a localhost or LAN address can never work."
+        )
+        mc_fields.addWidget(self.minecraft_skin_url_edit, 6, 1)
+
+        mc_fields.addWidget(QLabel("skin model"), 7, 0)
+        self.minecraft_skin_model_combo = QComboBox()
+        self.minecraft_skin_model_combo.addItems(list(SKIN_MODELS))
+        self.minecraft_skin_model_combo.setCurrentIndex(
+            list(SKIN_MODELS).index(
+                normalize_model(self.minecraft_options.get("minecraft_skin_model"))
+            )
+        )
+        self.minecraft_skin_model_combo.setToolTip(
+            "Fabric Tailor's body model: classic or slim.\n"
+            "Anything else makes the /skin command fail to parse."
+        )
+        self.minecraft_skin_model_combo.currentTextChanged.connect(self.on_minecraft_option_toggled)
+        mc_fields.addWidget(self.minecraft_skin_model_combo, 7, 1)
+
+        mc_layout.addLayout(mc_fields)
+
+        self.minecraft_status_label.setText(self.minecraft.summary())
+        self.minecraft_hud_label.setText("\n".join(self.minecraft.hud_lines()))
+
+        # What the body looks like in the world: the file Historia is publishing
+        # and the link the game was told to download it from. Kept out of the
+        # chat page on purpose, same as the rest of the Gaming panel.
+        skin_row = QHBoxLayout()
+        skin_row.setSpacing(8)
+
+        self.minecraft_skin_preview = QLabel("")
+        self.minecraft_skin_preview.setObjectName("skinPreview")
+        self.minecraft_skin_preview.setFixedSize(72, 72)
+        self.minecraft_skin_preview.setAlignment(Qt.AlignCenter)
+
+        self.minecraft_skin_label = QLabel("")
+        self.minecraft_skin_label.setObjectName("gamingHud")
+        self.minecraft_skin_label.setWordWrap(True)
+
+        skin_row.addWidget(self.minecraft_skin_preview)
+        skin_row.addWidget(self.minecraft_skin_label, 1)
+        mc_layout.addLayout(skin_row)
+
+        self._update_skin_widgets()
+
+        self.skin_stage_checkbox = QCheckBox("Copy it where the game can read it")
+        self.skin_stage_checkbox.setChecked(
+            bool(self.minecraft_options.get("minecraft_skin_stage_file", True))
+        )
+        self.skin_stage_checkbox.setToolTip(
+            "A launcher installed as a sandbox (PrismLauncher from Flathub)\n"
+            "cannot see most of your home folder: the game reads a path\n"
+            "there as *no file at all*, which is exactly what\n"
+            "    [FabricTailor] An error occurred: <path>\n"
+            "    (No such file or directory)\n"
+            "means. On, a copy of the skin is placed in that launcher's own\n"
+            "data folder, which both sides read under the same path. Off, the\n"
+            "path goes to the game exactly as typed - right when the file already\n"
+            "sits where the game can read it, or on an unsandboxed launcher."
+        )
+        self.skin_stage_checkbox.stateChanged.connect(self.on_minecraft_option_toggled)
+        mc_layout.addWidget(self.skin_stage_checkbox)
+
+        self.speak_events_checkbox = QCheckBox("Speak what happens in the game")
+        self.speak_events_checkbox.setChecked(
+            bool(self.minecraft_options.get("speak_events", True))
+        )
+        self.speak_events_checkbox.stateChanged.connect(self.on_minecraft_option_toggled)
+        mc_layout.addWidget(self.speak_events_checkbox)
+
+        self.echo_results_checkbox = QCheckBox("Show command results in the chat")
+        self.echo_results_checkbox.setToolTip(
+            "Inventory dumps, NEARBY_BLOCKS lists and \"Action output: ...\" lines\n"
+            "belong to the Gaming tab log, not to the conversation. Ticked, they\n"
+            "are also displayed in the chat panel; either way they are never\n"
+            "added to the history the model reads, because it already receives\n"
+            "each result as the tool's own answer."
+        )
+        self.echo_results_checkbox.setChecked(
+            bool(self.minecraft_options.get("echo_results_in_chat", False))
+        )
+        self.echo_results_checkbox.stateChanged.connect(self.on_minecraft_option_toggled)
+        mc_layout.addWidget(self.echo_results_checkbox)
+
+        self.quiet_game_chat_checkbox = QCheckBox(
+            "Keep result noise out of the game chat"
+        )
+        self.quiet_game_chat_checkbox.setToolTip(
+            "On (default): the HistoriaCraft plugin keeps mindcraft's own\n"
+            "command results out of Minecraft's chat and hands them to Historia\n"
+            "as events, so other players on that server do not see her inventory\n"
+            "dumps and the world stays readable.\n"
+            "Off: the results are printed in the game the way mindcraft does it\n"
+            "by itself. Needs a relaunch to take effect."
+        )
+        self.quiet_game_chat_checkbox.setChecked(
+            bool(self.minecraft_options.get("quiet_game_chat", True))
+        )
+        self.quiet_game_chat_checkbox.stateChanged.connect(self.on_minecraft_option_toggled)
+        mc_layout.addWidget(self.quiet_game_chat_checkbox)
+
+        self.raw_output_checkbox = QCheckBox("Show mindcraft console output")
+        self.raw_output_checkbox.setChecked(
+            bool(self.minecraft_options.get("show_raw_output", False))
+        )
+        self.raw_output_checkbox.stateChanged.connect(self.on_minecraft_option_toggled)
+        mc_layout.addWidget(self.raw_output_checkbox)
+
+        self.persona_notice_checkbox = QCheckBox("Tell Historia she is playing Minecraft")
+        self.persona_notice_checkbox.setChecked(
+            bool(self.minecraft_options.get("persona_notice", False))
+        )
+        self.persona_notice_checkbox.setToolTip(
+            "Adds the 'you are embodied right now' block to the prompt. Off until\n"
+            "the Minecraft behaviour work is done."
+        )
+        self.persona_notice_checkbox.stateChanged.connect(self.on_minecraft_option_toggled)
+        mc_layout.addWidget(self.persona_notice_checkbox)
+
+        self.minecraft_skin_checkbox = QCheckBox("Wear Historia's skin in the game")
+        self.minecraft_skin_checkbox.setChecked(
+            bool(self.minecraft_options.get("minecraft_skin_enabled", True))
+        )
+        self.minecraft_skin_checkbox.setToolTip(
+            "The body only asks the game to change its appearance: it says a Fabric\n"
+            "Tailor sentence, and the picture shows up on a client that runs that\n"
+            "mod plus Fabric API in the instance that hosts the world\n"
+            "(modrinth.com/mod/fabrictailor). Changing the skin needs a relaunch."
+        )
+        self.minecraft_skin_checkbox.stateChanged.connect(self.on_minecraft_option_toggled)
+        mc_layout.addWidget(self.minecraft_skin_checkbox)
+
+        self.minecraft_log_view = QTextEdit()
+        self.minecraft_log_view.setReadOnly(True)
+        self.minecraft_log_view.setObjectName("minecraftLog")
+        mc_layout.addWidget(self.minecraft_log_view, 1)
+
+        self.gaming_tabs.addTab(self.minecraft_panel, "Minecraft")
+        gaming_layout.addWidget(self.gaming_tabs)
+
+        self.pages.addWidget(self.gaming_page)
+
         top_bar = QHBoxLayout()
 
         top_bar.setSpacing(
@@ -1270,6 +1578,7 @@ class ChatWindow(QMainWindow):
         top_bar.addWidget(self.chat_tab_button)
         top_bar.addWidget(self.model_tab_button)
         top_bar.addWidget(self.options_tab_button)
+        top_bar.addWidget(self.gaming_tab_button)
         top_bar.addStretch(1)
 
         top_bar.addWidget(
@@ -1348,6 +1657,28 @@ class ChatWindow(QMainWindow):
             QPushButton:hover { background: #282c36; }
             QPushButton:pressed { background: #343945; }
             QPushButton:disabled { color: #777d88; background: #17191e; }
+
+            /* GAMING PAGE */
+            QLabel#gamingStatus {
+                color: #B8FFF5;
+                font-size: 15px;
+                font-weight: 600;
+            }
+            QLabel#gamingHud {
+                color: #9aa2b1;
+                font-size: 12px;
+            }
+            QLabel#skinPreview {
+                background: #0d0f14;
+                border: 1px solid #2a2f3a;
+                border-radius: 6px;
+            }
+            QTextEdit#minecraftLog {
+                background: #0d0f14;
+                border: 1px solid #2a2f3a;
+                border-radius: 10px;
+                padding: 8px;
+            }
 
             /* OPTIONS PAGE COMBO BOX */
             QComboBox {
@@ -1551,7 +1882,615 @@ class ChatWindow(QMainWindow):
             closed=True
         )
 
+        # Reflects the real state before the first paint: the Launch button
+        # is only available while the bridge is enabled in the options.
+        self._sync_minecraft_widgets()
+
         self.switch_page(0)
+
+    # ========================================================
+    # MINECRAFT (mindcraft-ce bridge)
+    # ========================================================
+
+    # --- options -------------------------------------------------
+
+    def _update_minecraft_options_from_widgets(self) -> None:
+        self.minecraft_options["mindcraft_dir"] = self.mindcraft_dir_edit.text().strip()
+        self.minecraft_options["minecraft_host"] = (
+            self.minecraft_host_edit.text().strip() or "127.0.0.1"
+        )
+        self.minecraft_options["minecraft_port"] = self.minecraft_port_spin.value()
+        self.minecraft_options["mindserver_port"] = self.mindserver_port_spin.value()
+        self.minecraft_options["bot_name"] = (
+            self.bot_name_edit.text().strip().replace(" ", "") or "Historia"
+        )
+        self.minecraft_options["player_name"] = self.player_name_edit.text().strip()
+        self.minecraft_options["result_timeout_seconds"] = self.result_timeout_spin.value()
+        self.minecraft_options["minecraft_enabled"] = (
+            self.minecraft_enable_checkbox.isChecked()
+        )
+        self.minecraft_options["speak_events"] = (
+            self.speak_events_checkbox.isChecked()
+        )
+        self.minecraft_options["echo_results_in_chat"] = (
+            self.echo_results_checkbox.isChecked()
+        )
+        self.minecraft_options["quiet_game_chat"] = (
+            self.quiet_game_chat_checkbox.isChecked()
+        )
+        self.minecraft_options["show_raw_output"] = (
+            self.raw_output_checkbox.isChecked()
+        )
+        self.minecraft_options["persona_notice"] = (
+            self.persona_notice_checkbox.isChecked()
+        )
+
+        # The skin settings are read again at the next launch: the game only
+        # downloads the picture while the body joins, so a new skin needs a
+        # relaunch rather than a restart of nothing.
+        self.minecraft_options["minecraft_skin_enabled"] = (
+            self.minecraft_skin_checkbox.isChecked()
+        )
+        self.minecraft_options["minecraft_skin_file"] = (
+            self.minecraft_skin_edit.text().strip()
+        )
+        self.minecraft_options["minecraft_skin_url"] = (
+            self.minecraft_skin_url_edit.text().strip()
+        )
+        self.minecraft_options["minecraft_skin_stage_file"] = (
+            self.skin_stage_checkbox.isChecked()
+        )
+        self.minecraft_options["minecraft_skin_model"] = normalize_model(
+            self.minecraft_skin_model_combo.currentText()
+        )
+
+        self.save_minecraft_options_to_file()
+        self.minecraft.set_options(self.minecraft_options)
+
+    def save_minecraft_options_to_file(self) -> None:
+        save_minecraft_options(
+            self.minecraft_options,
+            self.minecraft_options_file,
+        )
+
+    def on_minecraft_enabled_toggled(self, state: int) -> None:
+        self._update_minecraft_options_from_widgets()
+        self._apply_minecraft_tools()
+        self._sync_minecraft_widgets()
+
+    def on_minecraft_option_toggled(self, state: int) -> None:
+        self._update_minecraft_options_from_widgets()
+        self._apply_minecraft_tools()
+        self._sync_minecraft_widgets()
+
+    def browse_minecraft_skin_file(self) -> None:
+        start = (
+            str(self.minecraft_options.get("minecraft_skin_file", ""))
+            or str(Path.home())
+        )
+
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            "Historia's Minecraft skin",
+            start,
+            "Minecraft skin (*.png);;All files (*)",
+        )
+        if not path:
+            return
+
+        self.minecraft_skin_edit.setText(path)
+        self._update_minecraft_options_from_widgets()
+        self._sync_minecraft_widgets()
+        self._append_minecraft_log(
+            "Skin will be re-published on the next Launch.", "#858b99"
+        )
+
+    def browse_mindcraft_dir(self) -> None:
+        start = str(self.minecraft_options.get("mindcraft_dir", "")) or str(Path.home())
+
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "mindcraft folder",
+            start,
+        )
+        if not folder:
+            return
+
+        self.mindcraft_dir_edit.setText(folder)
+        self._update_minecraft_options_from_widgets()
+        self._sync_minecraft_widgets()
+
+    # --- what the model is allowed to do -------------------
+
+    def _apply_minecraft_tools(self) -> None:
+        """Advertise the Minecraft tools only while the body is connected.
+
+        The command reference is read from mindcraft's own command definitions,
+        so the model is never shown a command the game would reject.
+        """
+        if not self.minecraft.is_active():
+            self.agent.set_extra_tools(None, None, "")
+            return
+
+        catalog = self.minecraft.bridge.catalog
+        if not catalog.specs:
+            catalog.load_from_mindcraft(
+                Path(str(self.minecraft_options.get("mindcraft_dir", "")))
+            )
+
+        guideline = minecraft_prompt.command_rules(
+            catalog,
+            str(self.minecraft_options.get("bot_name", "Historia")),
+            str(self.minecraft_options.get("player_name", "")),
+        )
+
+        self.agent.set_extra_tools(
+            minecraft_tools.get_tool_schemas(),
+            lambda name, args: self._dispatch_minecraft_tool(name, args),
+            guideline,
+        )
+
+    def _dispatch_minecraft_tool(self, name: str, args: dict) -> str:
+        """Run one Minecraft tool, remembering that she spoke in game herself.
+
+        The flag is what keeps the automatic mirror of her reply from saying
+        the same sentence twice when she already chose minecraft_say.
+        """
+        answer = minecraft_tools.dispatch(self.minecraft, name, args)
+
+        if name == "minecraft_say":
+            self._game_said_this_turn = True
+            self._remember_game_said(str(args.get("text", "")))
+
+        return answer
+
+    # --- launch / close -------------------------------------
+
+    def launch_minecraft(self) -> None:
+        if not bool(self.minecraft_options.get("minecraft_enabled", False)):
+            QMessageBox.information(
+                self,
+                "Minecraft",
+                "Tick \"Enable the Minecraft bridge\" first, then press Launch.",
+            )
+            return
+
+        if self.minecraft.bridge.is_running() or self.minecraft.runtime.state == "launching":
+            self._append_minecraft_log("Minecraft is already running.", "#f2c37c")
+            return
+
+        self._append_minecraft_log(
+            "Checking the world, the tooling and the ports before starting…"
+        )
+        self._sync_minecraft_widgets()
+        self.minecraft.launch()
+
+    def close_minecraft(self) -> None:
+        if not self.minecraft.bridge.is_running():
+            self._append_minecraft_log("Nothing to close.", "#858b99")
+            self._sync_minecraft_widgets()
+            return
+
+        self._append_minecraft_log("Closing Minecraft…")
+        self.agent.set_extra_tools(None, None, "")
+        self.minecraft.close()
+
+    def handle_launch_report(self, ok, errors, warnings) -> None:
+        for warning in list(warnings or []):
+            self._append_minecraft_log(f"note: {warning}", "#f2c37c")
+
+        if bool(ok):
+            self._append_minecraft_log(
+                "mindcraft is up; Historia's body is on its way in."
+            )
+            self._apply_minecraft_tools()
+        else:
+            problems = list(errors or [])
+            for error in problems:
+                self._append_minecraft_log(f"{error}", "#ff8d8d")
+            if problems:
+                QMessageBox.warning(
+                    self,
+                    "Minecraft could not start",
+                    "\n".join(problems),
+                )
+
+        self._sync_minecraft_widgets()
+
+    def handle_game_closed(self, message: str) -> None:
+        if message:
+            self._append_minecraft_log(f"closing problem: {message}", "#ff8d8d")
+        else:
+            self._append_minecraft_log("Minecraft closed.", "#858b99")
+        self._sync_minecraft_widgets()
+
+    def handle_game_state(self, state: str, note: str) -> None:
+        if state == "online":
+            self._append_minecraft_log(f"In the world ({note})", "#B8FFF5")
+            self._apply_minecraft_tools()
+        elif state == "error":
+            self._append_minecraft_log(f"Minecraft error: {note}", "#ff8d8d")
+            self._apply_minecraft_tools()
+        elif state in ("offline", "off"):
+            self._apply_minecraft_tools()
+
+        self._sync_minecraft_widgets()
+
+    def handle_game_status(self, snapshot: dict) -> None:
+        if getattr(self, "minecraft_hud_label", None) is not None:
+            self.minecraft_hud_label.setText(
+                "\n".join(self.minecraft.hud_lines())
+            )
+
+    # --- what the game says ---------------------------------
+
+    def handle_player_game_message(self, username: str, text: str) -> None:
+        """A line typed inside Minecraft.
+
+        It goes into the conversation as a user turn, because it is the
+        user talking to Historia — just from a different window.
+        """
+        clean = str(text or "").strip()
+        if not clean:
+            return
+
+        if self._is_repeated_from_game(clean):
+            return
+
+        line = f"{username}: {clean}" if username else clean
+
+        self._append_minecraft_log(f"You (in game): {line}")
+        self.append_user_message(line)
+        self.messages.append(ChatMessage("user", line))
+
+        # The first in-game name seen is usually the player: remember it so
+        # commands like !followPlayer can be written without guessing.
+        if (
+            username
+            and not str(self.minecraft_options.get("player_name", ""))
+            and username != str(self.minecraft_options.get("bot_name", "Historia"))
+        ):
+            self.player_name_edit.setText(username)
+            self._update_minecraft_options_from_widgets()
+            self._apply_minecraft_tools()
+            self._append_minecraft_log(
+                f"Noted your in-game name as {username}.", "#B8FFF5"
+            )
+
+        # And now answer it: the line is a message, not a log entry.
+        self._queue_game_turn()
+
+    # ========================================================
+    # Turning a game line into a request
+    # ========================================================
+
+    def _queue_game_turn(self) -> None:
+        """Start the reply that a line typed inside Minecraft deserves.
+
+        Deferral follows the screenshot rule: while Historia is answering,
+        the request is remembered instead of cutting her off, and only the
+        newest one is kept. Nothing is lost, because every game line has
+        already been appended to ``self.messages``, so the older ones ride
+        along with the next request as history.
+        """
+        if self.worker is not None and self.worker.isRunning():
+            self._pending_game_turn = True
+            return
+
+        if self.input_box.toPlainText().strip():
+            # The user is writing something themselves: their own Send
+            # click will carry this game line as history. Stealing the
+            # input mid-sentence would be rude.
+            self._pending_game_turn = True
+            return
+
+        self._send_game_turn()
+
+    def _send_game_turn(self) -> None:
+        """Ask Historia about the game line that was just appended.
+
+        The user turn is already in the history, so this only opens her
+        mouth: same banner, same buttons, same worker as ``send_message``,
+        except that the input box is left alone (it is empty by then
+        anyway) and nothing is cleared from it.
+        """
+        self.tts.stop()
+        self.stop_viewer_speech()
+        self._pcm_chunks.clear()
+        self._audio_sent_to_browser = False
+
+        self.chat_view.append("<b>Historia:</b> ")
+        self.hud_log.append(
+            '<span style="color:#B8FFF5; font-weight:600;">'
+            "Historia:"
+            "</span> "
+        )
+
+        self.send_button.setEnabled(False)
+        self.hud_send_button.setEnabled(False)
+        self.voice_button.setEnabled(False)
+        self.hud_voice_button.setEnabled(False)
+        self.screenshot_button.setEnabled(False)
+        self.hud_screenshot_button.setEnabled(False)
+        self.reset_button.setEnabled(False)
+
+        self._start_chat_worker(self._build_request_history())
+
+    def _flush_pending_game_turn(self) -> None:
+        if not self._pending_game_turn:
+            return
+
+        self._pending_game_turn = False
+        # Re-enters the deferral test, so a pending line waits again
+        # instead of being dropped when something else just started.
+        self._queue_game_turn()
+
+    def handle_game_message(self, kind: str, text: str) -> None:
+        """kind: 'Historia' = her own words inside the game,
+        'world' = what the world answers to the body."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+
+        if kind == "Historia":
+            # Her reply is already spoken and shown; only the game copy
+            # needs logging.
+            self._append_minecraft_log(f"Historia (in game): {clean}", "#B8FFF5")
+            return
+
+        self._append_minecraft_log(f"World: {clean}")
+
+        # Display only. A world line is never pushed into self.messages:
+        # the model reads the world through tool results and the HUD, and
+        # one system message per game line is what filled the chat before.
+        if bool(self.minecraft_options.get("echo_results_in_chat", False)):
+            self.append_system_message(f"(in the game) {clean}")
+
+        self._react_game_expression("world", clean)
+
+        if bool(self.minecraft_options.get("speak_events", True)):
+            self._speak_game_line(clean)
+
+    def handle_game_result(self, kind: str, text: str) -> None:
+        """mindcraft's own report after a command: STATS, INVENTORY,
+        CRAFTABLE_ITEMS, \"Action output: ...\".
+
+        Kept out of the chat panel and out of the conversation by default:
+        Historia already read it as the tool's return value, so showing it
+        again is noise twice over. The Gaming tab log still carries it, and
+        the chat checkbox can display it without ever feeding it back.
+        """
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return
+
+        self._append_minecraft_log(f"Result: {clean[:400]}", "#6d7480")
+
+        if bool(self.minecraft_options.get("echo_results_in_chat", False)):
+            self.append_system_message(f"(in the game) {clean[:400]}")
+
+    def handle_game_problem(self, text: str) -> None:
+        """A failure, a kick, an ejection: the chat page says this one.
+
+        Silence about a real problem is worse than one extra line, which is
+        why routine news (skin notes, the body joining) stays in the Gaming
+        tab while trouble is allowed onto the chat.
+        """
+        self._append_minecraft_log(text, "#ff8d8d")
+        self.append_system_message(f"Minecraft: {text}")
+
+    def handle_game_notice(self, text: str) -> None:
+        self._append_minecraft_log(text, "#f2c37c")
+
+    def handle_game_console(self, stream: str, line: str) -> None:
+        if not bool(self.minecraft_options.get("show_raw_output", False)):
+            return
+        self._append_minecraft_log(
+            f"[{stream}] {line}",
+            "#6d7480",
+        )
+
+    # --- display, voice, face --------------------------------
+
+    def _append_minecraft_log(self, text: str, color: str = "") -> None:
+        if getattr(self, "minecraft_log_view", None) is None:
+            return
+
+        safe = self._escape_game_text(text)
+        if color:
+            safe = f'<span style="color:{color};">{safe}</span>'
+
+        self.minecraft_log_view.append(safe)
+
+        # The log is kept small and pinned to the newest line.
+        if self.minecraft_log_view.document().blockCount() > 400:
+            cursor = self.minecraft_log_view.textCursor()
+            cursor.movePosition(QTextCursor.StartOfDocument)
+            cursor.movePosition(
+                QTextCursor.Down,
+                QTextCursor.KeepAnchor,
+                250,
+            )
+            self.minecraft_log_view.setFocus(cursor)
+            cursor.deleteSelection()
+
+        cursor = self.minecraft_log_view.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        self.minecraft_log_view.setTextCursor(cursor)
+
+    def _sync_minecraft_widgets(self) -> None:
+        if getattr(self, "minecraft_launch_button", None) is None:
+            return
+
+        running = self.minecraft.bridge.is_running()
+        state = self.minecraft.runtime.state
+        launching = state == "launching"
+        enabled = bool(self.minecraft_options.get("minecraft_enabled", False))
+
+        self.minecraft_launch_button.setEnabled(enabled and not running and not launching)
+        self.minecraft_close_button.setEnabled(running or launching)
+
+        self.minecraft_status_label.setText(self.minecraft.summary())
+        self.minecraft_hud_label.setText("\n".join(self.minecraft.hud_lines()))
+        self._update_skin_widgets()
+
+    def _update_skin_widgets(self) -> None:
+        """Show the body's face in the Gaming panel.
+
+        The thumbnail is the file Historia publishes; the line next to it is
+        what the game was actually told, which only exists once a body joined
+        and asked for it. Neither of them belongs to the chat page.
+        """
+        if getattr(self, "minecraft_skin_label", None) is None:
+            return
+
+        self.minecraft_skin_label.setText(self.minecraft.skin_line())
+
+        skin_file = str(self.minecraft_options.get("minecraft_skin_file", "")).strip()
+        pixmap = QPixmap(skin_file) if skin_file else QPixmap()
+
+        if pixmap.isNull():
+            self.minecraft_skin_preview.setPixmap(QPixmap())
+            self.minecraft_skin_preview.setText("no skin file")
+        else:
+            self.minecraft_skin_preview.setPixmap(
+                pixmap.scaled(64, 64, Qt.KeepAspectRatio)
+            )
+
+    def _speak_game_line(self, text: str) -> None:
+        """Read a game line out loud, unless Historia is busy answering."""
+        if not bool(self.system_options.get("tts_enabled", True)):
+            return
+        if self.worker is not None:
+            return
+
+        self.tts.feed_text(text)
+        self.tts.finish_response()
+
+    def _react_game_expression(self, kind: str, text: str) -> None:
+        """A face reaction to what the game just reported.
+
+        Expression names come from the VRM file; unknown names are ignored
+        by the renderer, so this stays safe if Historia's model uses a
+        different set (see the note in gaming/minecraft/README.md).
+        """
+        lowered = str(text or "").lower()
+
+        if kind != "world":
+            return
+
+        if any(word in lowered for word in ("could not", "not found", "error", "no ")):
+            name, weight = "surprise", 0.6
+        elif any(word in lowered for word in ("attack", "hurt", "kill", "died")):
+            name, weight = "angry", 0.7
+        elif any(word in lowered for word in ("success", "arrived", "crafted", "collected", "placed")):
+            name, weight = "happy", 0.7
+        elif any(word in lowered for word in ("hunger", "starving")):
+            name, weight = "sad", 0.6
+        else:
+            return
+
+        self._run_viewer_javascript(
+            "window.HistoriaVRM?.setExpression('" + name + "', " + str(weight) + ");"
+        )
+
+    # --- what the game hears of her reply ------------------
+
+    def _remember_game_said(self, text: str) -> None:
+        """Remember a sentence that was put into the game chat, so neither
+        minecraft_say nor the automatic mirror says it twice.
+        """
+        clean = " ".join(str(text or "").split()).lower()
+        if not clean:
+            return
+
+        self._minecraft_game_said.append((clean, time.monotonic()))
+        if len(self._minecraft_game_said) > 40:
+            self._minecraft_game_said = self._minecraft_game_said[-40:]
+
+    def _already_said_in_game(self, text: str) -> bool:
+        clean = " ".join(str(text or "").split()).lower()
+        if not clean:
+            return False
+
+        cutoff = time.monotonic() - 12.0
+        for seen, when in self._minecraft_game_said:
+            if when < cutoff:
+                continue
+            if seen == clean or clean in seen or seen in clean:
+                return True
+        return False
+
+    def _mirror_reply_in_game(self, reply: str) -> None:
+        """Say Historia's chat reply inside Minecraft as well.
+
+        Her ordinary reply used to exist only on the chat panel: the body
+        stayed silent while she talked about what it had just done. The
+        sentence goes through the plugin's !historiaSay, so it costs no model
+        call and the words are exactly hers.
+
+        The clip is not decoration: mineflayer sends one chat packet per
+        line and a long string is dropped by the game, so a reply has to fit
+        the bubble whatever the prompt said.
+        """
+        if not self.minecraft.is_in_world():
+            return
+
+        clean = " ".join(str(reply or "").split())
+        if not clean:
+            return
+
+        if self._game_said_this_turn:
+            # She already chose to speak in game herself this turn.
+            return
+
+        if self._already_said_in_game(clean):
+            return
+
+        # bridge.say owns the size rule (one game chat bubble, clipped by
+        # GAME_CHAT_LIMIT) and returns the sentence it actually sent.
+        said = self.minecraft.say(clean)
+
+        if not said or said.startswith("("):
+            self._append_minecraft_log(
+                f"Her reply stayed on the chat panel: {said}", "#f2c37c"
+            )
+            return
+
+        self._remember_game_said(said)
+
+    # --- both inputs, one conversation ---------------------
+
+    def _remember_local_message(self, text: str) -> None:
+        clean = " ".join(str(text or "").split()).lower()
+        if not clean:
+            return
+
+        self._minecraft_local_said.append((clean, time.monotonic()))
+        if len(self._minecraft_local_said) > 40:
+            self._minecraft_local_said = self._minecraft_local_said[-40:]
+
+    def _is_repeated_from_game(self, text: str) -> bool:
+        clean = " ".join(str(text or "").split()).lower()
+        if not clean:
+            return False
+
+        cutoff = time.monotonic() - 6.0
+        for seen, when in self._minecraft_local_said:
+            if when < cutoff:
+                continue
+            if seen == clean or clean in seen or seen in clean:
+                return True
+        return False
+
+    @staticmethod
+    def _escape_game_text(text: str) -> str:
+        return (
+            str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
 
     # ========================================================
     # PAGE SWITCH
@@ -1602,11 +2541,13 @@ class ChatWindow(QMainWindow):
         self.chat_tab_button.setProperty("active", page == 0)
         self.model_tab_button.setProperty("active", page == 1)
         self.options_tab_button.setProperty("active", page == 2)
+        self.gaming_tab_button.setProperty("active", page == 3)
 
         for button in (
             self.chat_tab_button,
             self.model_tab_button,
             self.options_tab_button,
+            self.gaming_tab_button,
         ):
             button.style().unpolish(button)
             button.style().polish(button)
@@ -1832,6 +2773,11 @@ class ChatWindow(QMainWindow):
                 "You are a helpful local assistant.",
             )
         ]
+
+        # Minecraft is deliberately untouched: resetting the chat does not
+        # mean leaving the world. Close it from the Gaming tab instead.
+        self._minecraft_local_said.clear()
+        self._minecraft_game_said.clear()
 
         self.chat_view.clear()
 
@@ -2455,6 +3401,10 @@ class ChatWindow(QMainWindow):
         if not text and staged_image is None:
             return
 
+        # Remembered so the same line, typed inside Minecraft instead,
+        # is not appended to the conversation twice.
+        self._remember_local_message(text)
+
         self.tts.stop()
         self.stop_viewer_speech()
         self._pcm_chunks.clear()
@@ -2561,6 +3511,21 @@ class ChatWindow(QMainWindow):
                 }
             )
 
+        # Minecraft persona block: empty unless the body is connected AND
+        # the Gaming tab option is ticked (gaming/minecraft/prompt.py).
+        game_notice = minecraft_prompt.mode_notice(
+            self.minecraft,
+            self.minecraft_options,
+            str(self.minecraft_options.get("bot_name", "Historia")),
+        )
+        if game_notice:
+            extra_system.append(
+                {
+                    "role": "system",
+                    "content": game_notice,
+                }
+            )
+
         for offset, block in enumerate(extra_system):
             history_dicts.insert(1 + offset, block)
 
@@ -2574,6 +3539,10 @@ class ChatWindow(QMainWindow):
         self,
         history_dicts: list[dict],
     ) -> None:
+
+        # A new turn: she has not spoken in the game for it yet, which is what
+        # decides later whether her reply is mirrored into the world too.
+        self._game_said_this_turn = False
 
         self.worker = ChatWorker(
             self.agent,
@@ -2994,6 +3963,10 @@ class ChatWindow(QMainWindow):
             )
         )
 
+        # Her words belong to the world too: say the reply in-game while a
+        # body is standing there.
+        self._mirror_reply_in_game(reply)
+
         self.tts.finish_response()
 
         self.restore_buttons()
@@ -3001,6 +3974,7 @@ class ChatWindow(QMainWindow):
         self.worker = None
 
         self._flush_pending_screenshot()
+        self._flush_pending_game_turn()
 
         # Option 3: a successful reply keeps the automatic
         # screenshot \u2192 answer loop going (until disabled or the
@@ -3051,6 +4025,7 @@ class ChatWindow(QMainWindow):
         self.worker = None
 
         self._flush_pending_screenshot()
+        self._flush_pending_game_turn()
 
     # ========================================================
     # RESIZE
@@ -3084,6 +4059,12 @@ class ChatWindow(QMainWindow):
     ) -> None:
 
         self.viewer_server.stop()
+
+        # The mindcraft process tree goes down with the app: the bridge
+        # owns the process group, so no node process survives a closed
+        # window.
+        if getattr(self, "minecraft", None) is not None:
+            self.minecraft.bridge.stop()
 
         if (
             getattr(self, "screenshot_bridge", None)

@@ -72,8 +72,53 @@ def _is_android() -> bool:
     return False
 
 
+def _require_desktop_dependencies() -> None:
+    """Say which interpreter to use, instead of a deep ModuleNotFoundError.
+
+    The desktop dependencies are installed for **Python 3.12**
+    (``~/.local/lib/python3.12/site-packages``, as ``requirements.txt``
+    states). Launching the app with another interpreter - ``/usr/bin/python``
+    is 3.14 on this machine - fails inside ``memory/embeddings.py``, which
+    hides the actual cause: the wrong Python was started.
+    """
+    if _is_android():
+        # The phone bundles its own dependencies; nothing to check here.
+        return
+
+    try:
+        import numpy  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+
+    version = f"{sys.version_info[0]}.{sys.version_info[1]}"
+
+    # The version the dependencies were installed for, from requirements.txt.
+    for other in ("3.12", "3.11", "3.13"):
+        if other == version:
+            continue
+        site = Path.home() / ".local" / "lib" / f"python{other}" / "site-packages"
+        if site.is_dir():
+            raise SystemExit(
+                "Historia's dependencies are not installed for this interpreter.\n"
+                f"  running: {sys.executable} (Python {version})\n"
+                f"  found them under: Python {other} ({site})\n"
+                f"  start it with: python{other} main.py\n"
+                "  (a virtualenv deliberately ignores ~/.local: run the plain"
+                " interpreter, or install requirements.txt inside the venv)"
+            )
+
+    raise SystemExit(
+        "Historia's dependencies are not installed for this interpreter.\n"
+        f"  running: {sys.executable} (Python {version})\n"
+        "  install them with: pip install -r requirements.txt"
+    )
+
+
 def run_app() -> None:
     _use_bundled_http_dependencies()
+    _require_desktop_dependencies()
 
     if _is_android():
         from ui.android_chat_window import run_app as platform_run_app

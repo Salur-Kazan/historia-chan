@@ -55,7 +55,7 @@ playing costs exactly one inference: her own.
 | "collect 10 wood" | `!nearbyBlocks` → `!collectBlocks("oak_log", 10)` | world query, then mining |
 | "what do you see?" | `!entities`, `!nearbyBlocks`, `!stats` | text answers, no screenshots |
 | Historia's own sentence in-game | `!historiaSay("nice, that worked")` | the plugin, no LLM |
-| her whole reply inside Minecraft | automatic, from the finished chat reply | `!historiaSay`, no LLM, clipped to one bubble |
+| her whole reply inside Minecraft | automatic, from the finished chat reply | `!historiaSay`, no LLM, split into as many bubbles as it needs |
 
 World state arrives as **text** (`!stats`, `!inventory`, `!nearbyBlocks`,
 `!entities`, `!craftable`, `!savedPlaces`, `!searchWiki`), so the bot's
@@ -218,11 +218,11 @@ says one sentence in-game, and closes.
 | File | Role |
 |---|---|
 | `bridge_client.js` | starts `node main.js` with `SETTINGS_PATH`, speaks Socket.IO to the mindserver, turns everything into JSON lines |
-| `bridge.py` | process tree, preflight gate, event stream, command sending and result waiting, the `MINECRAFT_QUIET_CHAT` switch, `GAME_CHAT_LIMIT` for one game bubble |
+| `bridge.py` | process tree, preflight gate, event stream, command sending and result waiting, the `MINECRAFT_QUIET_CHAT` switch, `GAME_CHAT_LIMIT` plus `split_game_bubbles` |
 | `qt_bridge.py` | the same events as Qt signals: `game_result` for a command answer, `noticed` for routine news, `bothered` for a real problem |
 | `commands.py` | command catalogue parsed from mindcraft's `actions.js` / `queries.js` / plugins, plus validation |
-| `tools.py` | `minecraft_command`, `minecraft_query`, `minecraft_say`, `minecraft_status` for `llm/agent.py` |
-| `prompt.py` | the command rules block (including "be brief, you are in a game"), and the persona block that is still off |
+| `tools.py` | `minecraft_command`, `minecraft_query`, `minecraft_status` for `llm/agent.py` (no say tool: the mirror already speaks her reply) |
+| `prompt.py` | the game note (`avatar/system/game.txt`) plus the live command reference, and the persona block that is still off |
 | `state.py` | `off / launching / online / offline / error` and the HUD numbers |
 | `options.py` | `config/minecraft_options.json` and the TCP probes |
 | `skin.py` | checks the skin PNG, spots Fabric Tailor + Fabric API, decides the sentence to send |
@@ -251,8 +251,8 @@ It is refreshed on every launch if it differs from the copy in this repo.
 The plugin
 
 - registers `!historiaSay("text")`, which prints Historia's exact words
-  in-game at zero LLM cost (the automatic mirror of her reply and the
-  `minecraft_say` tool both go through it),
+  in-game at zero LLM cost (the automatic mirror of her reply goes through
+  it, and nothing else does: there is no say tool),
 - publishes `player_said`, `bot_said`, `command_ack`, `command_result`,
   `spawn`, `kicked`, `skin_note`, `skin_reply` events to the mindserver as
   `@@HISTORIA@@{...}` messages, so the bridge reads structured data instead
@@ -295,11 +295,13 @@ overrides are handed over through `SETTINGS_PATH`, with absolute paths, so
   plugin loaded, the plugin suppresses that write and republishes the text as
   a `command_result` event; untick the option and the old behaviour, visible
   to everyone on the server, comes back.
-- **A mirrored reply is one bubble.** Her chat reply is said in the world at
-  `GAME_CHAT_LIMIT` (200) characters: `bridge.say` clips it instead of splitting
-  it, because two packets would look like two unrelated remarks. A long answer
-  therefore says less in the game than in the chat, which is why
-  `command_rules()` asks her for one or two short sentences in the first place.
+- **A mirrored reply is split into bubbles.** Her chat reply is said in the
+  world in pieces of at most `GAME_CHAT_LIMIT` (200) characters: `split_game_bubbles`
+  breaks at the last sentence end inside the limit, then at the last space,
+  so a long answer arrives as two or three connected remarks instead of losing
+  its tail. The game sees separate packets, which reads as separate remarks
+  rather than one clipped sentence; `avatar/system/game.txt` still suggests
+  keeping a game line short because that is how a bubble looks.
 - **The model was not trained for Minecraft.** Your GGUF
   (`Qwen3.8-Flash-Next GSQ-RCO Coder MTP` at the time of writing) is a
   coder model, so it may write commands with the wrong argument count or
@@ -326,14 +328,22 @@ overrides are handed over through `SETTINGS_PATH`, with absolute paths, so
   "you are embodied right now" text to the prompt. Ticking it before the
   behaviour work is done changes how Historia talks; the block is
   implemented in `prompt.mode_notice()` and ready for it.
+- **The game text is only present while the body is in the world.** `command_rules()`
+  goes in as `extra_guideline` from `_apply_minecraft_tools`, which gates on
+  `is_in_world` (state ONLINE), not `is_active`: while mindcraft is still LAUNCHING
+  there is no body, and telling her there is one makes her first command fail.
+  A plain chat therefore carries no game block, no `minecraft_*` tools and no
+  game vocabulary. `mode_notice()` checks `is_in_world()` too, as a call, not
+  as an attribute.
 - **Both prompt blocks are re-sent on every request.** `command_rules()` goes in
-  as `extra_guideline` while the body is connected, `mode_notice()` as an extra
-  system message when ticked (`_build_request_history`), and `llm/client.py`
-  merges all system messages into one prompt. The command reference is the
-  expensive part, and anything volatile inside those blocks invalidates llama.cpp's
-  prompt cache from that point on — which is why `mode_notice()` puts
-  position/HP/hunger on the **last** line, and the "be brief in a game" rule
-  lives in `command_rules()` as fixed text that never changes.
+  as `extra_guideline`, `mode_notice()` as an extra system message when ticked
+  (`_build_request_history`), and `llm/client.py` merges everything into one
+  prompt: character files, then the notes, then the per-request blocks. The
+  command reference is the expensive part (41 commands, ~3.5k chars), and anything
+  volatile inside those blocks invalidates llama.cpp's prompt cache from that
+  point on — which is why `mode_notice()` puts position/HP/hunger on the **last**
+  line, and the fixed note lives in `avatar/system/game.txt` as text that never
+  changes. `python3 -m tools.prompt_report` prints the real size of each mode.
 
 ## Troubleshooting
 
@@ -351,8 +361,10 @@ overrides are handed over through `SETTINGS_PATH`, with absolute paths, so
 | command rejected with "takes N argument(s)" | mindcraft's own signature differs from what the model wrote; the rejection message names the parameters, and `python -m gaming.minecraft.selftest` prints the whole reference |
 | the game chat shows no answer to a command you sent, yet Historia reports the numbers correctly | that is the result filter doing its job: the answer came back as a `command_result` event and is in the Gaming tab log as `Result: …`. Untick "Keep result noise out of the game chat" to have it written into the world; a plugin that did not load turns the filter off silently |
 | a `STATS`/`INVENTORY` line still appears in the game chat | it did not match `RESULT_MARKERS` — mindcraft reworded it, or it arrived outside a command window. The Gaming tab log still holds it; add the new prefix to the list in the plugin |
-| Historia's reply is not said inside Minecraft | the body must be in the world (a launch still walking does not mirror), the reply must be non-empty, and a sentence she already spoke with `minecraft_say` this turn is not repeated. `Her reply stayed on the chat panel: …` in the Gaming tab log means the send itself refused |
-| the same sentence is said twice in the game | the dedupe window is 12 seconds per sentence and a relaunch clears it; her reply plus her own `minecraft_say` in one turn is covered by `_game_said_this_turn` |
+| Historia's reply is not said inside Minecraft | the body must be in the world (`is_in_world`, a launch still walking does not mirror) and the reply must be non-empty. `Her reply stayed on the chat panel: …` in the Gaming tab log means the send itself refused |
+| the same sentence is said twice in the game | the dedupe window is 12 seconds per sentence and a relaunch clears it; there is no say tool, so the only sender is the automatic mirror |
+| she claims she did something the game never did | the tool call never ran, or the command was written into chat instead of sent through `minecraft_command` (inline commands are never executed: `max_commands: 0`). The Gaming tab line `turn: N round(s), …` says which tools really ran |
+| a turn keeps searching | the Gaming tab shows `stopped by repeat guard / tool failures / call cap / time budget`; those are the guards in `llm/agent.py` ending the turn instead of letting it loop |
 
 ## Not done yet
 

@@ -44,15 +44,57 @@ logger = logging.getLogger(__name__)
 BRIDGE_SCRIPT = Path(__file__).resolve().parent / "bridge_client.js"
 
 # One Minecraft chat line. mineflayer sends a single chat packet per message
-# and the game drops anything longer, so a sentence that does not fit is not
-# split here: bridge.say clips it and reports what was actually said.
+# and the game drops anything longer, so a reply has to fit a bubble.
 GAME_CHAT_LIMIT = 200
 
 # What send_command returns when the body accepted the command but has not
 # finished (or never reports). Historia reads this as "keep going".
 PENDING = "(the body is still working on it)"
 
+# What a follow-up call reports while an earlier command is still running.
 RESULT_STILL_RUNNING = "(action still running)"
+
+#: Sentence ends a bubble may break after, longest first.
+BUBBLE_BREAKS = ".!?:"
+
+
+def split_game_bubbles(text: str, limit: int = GAME_CHAT_LIMIT) -> list[str]:
+    """Cut a reply into chat bubbles, each at most ``limit`` characters.
+
+    Minecraft shows one bubble per line. A reply longer than one bubble is
+    not thrown away and not clipped: it arrives as two or three connected
+    remarks. The break is taken after the last sentence end inside the limit,
+    then at the last space, and only a single word longer than the limit
+    gets cut.
+    """
+    remaining = " ".join(str(text or "").split())
+    if not remaining:
+        return []
+
+    bubbles: list[str] = []
+    while len(remaining) > limit:
+        window = remaining[:limit]
+
+        cut = 0
+        floor = max(1, len(window) // 3)
+        for index in range(len(window) - 1, floor - 1, -1):
+            if window[index] in BUBBLE_BREAKS:
+                cut = index + 1
+                break
+        if not cut:
+            space = window.rfind(" ")
+            if space > floor:
+                cut = space
+        if not cut:
+            # One word longer than a bubble: cut it rather than lose it.
+            cut = limit
+
+        bubbles.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+
+    if remaining:
+        bubbles.append(remaining)
+    return bubbles
 
 
 class MinecraftBridge:
@@ -307,10 +349,12 @@ class MinecraftBridge:
         return self.send_command(text, wait=True, timeout=timeout or 15.0)
 
     def say(self, text: str) -> str:
-        """Put Historia's own words into the game chat.
+        """Put one bubble of Historia's own words into the game chat.
 
-        Goes through the plugin action ``!historiaSay`` so the wording is
-        exactly hers and no model call is involved.
+        Goes through the plugin action ``!historiaSay``, so the wording is
+        exactly hers and no model call is involved. One bubble is already
+        what ``say_bubbles`` produces; the clip below stays only as a
+        safety net for a caller that forgot to split.
         """
         if not self.is_running():
             return "(Minecraft is not running)"
@@ -320,14 +364,27 @@ class MinecraftBridge:
             return "(nothing to say)"
 
         if len(clean) > GAME_CHAT_LIMIT:
-            # Clipped, never split: two packets would arrive as two bubbles
-            # and look like two unconnected remarks.
             clean = clean[:GAME_CHAT_LIMIT].rstrip()
 
         if not self._send({"op": "say", "text": clean}):
             return "(the body is not connected)"
 
         return clean
+
+    def say_bubbles(self, text: str) -> list[str]:
+        """Historia's words inside the world, split to fit the bubbles.
+
+        Returns the bubbles actually sent. When one of them comes back
+        as a "(...)" note the list ends there, because that note is what
+        the Gaming tab should report.
+        """
+        sent: list[str] = []
+        for bubble in split_game_bubbles(text):
+            said = self.say(bubble)
+            if said.startswith("("):
+                return sent + [said]
+            sent.append(said)
+        return sent
 
     # ========================================================
     # The event stream

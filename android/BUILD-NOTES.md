@@ -146,12 +146,21 @@ handlers ~1013/1022; `vision_checkbox.setEnabled(False)` ~600; `vrm_model_combo.
    `.safe_web_tool` → import guard must live in `llm/safe_web_tool.py` / `llm/__init__.py`, not only in the UI.
 3. `bs4` is used only inside methods of `safe_web_tool.py` (~492 Bing search, ~630 page title, YouTube path)
    → Tavily provider needs **no bs4**.
-4. Agent nudge logic (`_SEARCH_PROMISE_PATTERNS`, up to 3 nudges) can force a `web_search` tool call even when
-   the option is off → runtime failure risk, not just import-time.
-5. `client.chat_stream()` (real SSE, temp 0.7) vs `chat_with_tools()` (temp 0.1, non-stream, then yielded per
-   character): both use `_build_messages()` so **character prompt + system instructions are identical**, but
-   `chat_stream()` does **not** call `_strip_thinking()` and no `_strip_tool_markup()` wrapper exists on it
-   → the no-tools path needs a streaming-safe thinking/tool-markup stripper.
+4. The agent's nudge logic (`_SEARCH_PROMISE_PATTERNS`) is gone: it invented a
+   user message telling the model it was avoiding the tool, which the model read
+   as something the user had said. Nothing in `llm/agent.py` adds text to the
+   conversation any more; the guards only *stop* a turn (repeat guard, two
+   failures in a row, a call cap, a time budget). Android never ran the agent,
+   so this was never a phone problem, but the note stays here because the same
+   fear (a tool firing that the user never asked for) applies to the phone build
+   where web search is off.
+5. `client.chat_stream()` (real SSE, temp 0.7, no tools) is the Android path;
+   `chat_with_tools()` (temp 0.35, non-stream) is the desktop agent path. Both
+   go through `_build_messages`, and the tool note appears only when a tool is
+   actually registered (`include_tools=bool(tools) or bool(extra_guideline)`),
+   so the phone prompt is the character and nothing else. `chat_stream()` still
+   needs the phone-side `StreamCleaner` for thinking markup: `ask_stream` on
+   desktop strips markup per answer, the SSE deltas need their own cleaner.
 
 ## Step 17 APK audit (verified facts)
 

@@ -364,9 +364,11 @@ class ChatWindow(QMainWindow):
         self._memory_worker: MemoryWorker | None = None
         self._memory_pending_turn: tuple[str, str] | None = None
 
-        self.messages: list[ChatMessage] = [
-            ChatMessage("system", "You are a helpful local assistant."),
-        ]
+        # No seeded system message: the character definition already says
+        # who she is, and "you are a helpful local assistant" sits right
+        # next to her own "do not behave like a generic assistant" rule,
+        # giving the model a plain-assistant identity to fall back on.
+        self.messages: list[ChatMessage] = []
 
         self.worker: ChatWorker | None = None
 
@@ -382,9 +384,9 @@ class ChatWindow(QMainWindow):
         # the game is not displayed twice (both inputs are accepted).
         self._minecraft_local_said: list[tuple[str, float]] = []
 
-        # The same idea on the other side: sentences Historia already had
-        # spoken in the game by her own minecraft_say call, so the automatic
-        # mirror of her reply does not say them a second time.
+        # Sentences already put into the game chat, so a reply that reaches
+        # the mirror twice (a flushed game turn, for example) is not said
+        # a second time.
         self._minecraft_game_said: list[tuple[str, float]] = []
         self._game_said_this_turn = False
 
@@ -2003,12 +2005,15 @@ class ChatWindow(QMainWindow):
     # --- what the model is allowed to do -------------------
 
     def _apply_minecraft_tools(self) -> None:
-        """Advertise the Minecraft tools only while the body is connected.
+        """Advertise the Minecraft tools only while the body is in the world.
 
+        ``is_in_world`` (state ONLINE) rather than ``is_active``: while
+        mindcraft is still LAUNCHING there is no body yet, and telling her
+        there is one makes her first command fail, which is a loop starter.
         The command reference is read from mindcraft's own command definitions,
         so the model is never shown a command the game would reject.
         """
-        if not self.minecraft.is_active():
+        if not self.minecraft.is_in_world():
             self.agent.set_extra_tools(None, None, "")
             return
 
@@ -2031,18 +2036,13 @@ class ChatWindow(QMainWindow):
         )
 
     def _dispatch_minecraft_tool(self, name: str, args: dict) -> str:
-        """Run one Minecraft tool, remembering that she spoke in game herself.
+        """Run one Minecraft tool through the session.
 
-        The flag is what keeps the automatic mirror of her reply from saying
-        the same sentence twice when she already chose minecraft_say.
+        There is no say tool: her reply is mirrored into the world once,
+        by _mirror_reply_in_game, so a tool that said the same sentence
+        again could only ever duplicate it.
         """
-        answer = minecraft_tools.dispatch(self.minecraft, name, args)
-
-        if name == "minecraft_say":
-            self._game_said_this_turn = True
-            self._remember_game_said(str(args.get("text", "")))
-
-        return answer
+        return minecraft_tools.dispatch(self.minecraft, name, args)
 
     # --- launch / close -------------------------------------
 
@@ -2397,8 +2397,11 @@ class ChatWindow(QMainWindow):
     # --- what the game hears of her reply ------------------
 
     def _remember_game_said(self, text: str) -> None:
-        """Remember a sentence that was put into the game chat, so neither
-        minecraft_say nor the automatic mirror says it twice.
+        """Remember a sentence that was put into the game chat.
+
+        The dedupe window is what stops the same words from being sent
+        twice in one turn; it is per sentence and short on purpose, so
+        Historia repeating herself a minute later is still her own doing.
         """
         clean = " ".join(str(text or "").split()).lower()
         if not clean:
@@ -2426,12 +2429,12 @@ class ChatWindow(QMainWindow):
 
         Her ordinary reply used to exist only on the chat panel: the body
         stayed silent while she talked about what it had just done. The
-        sentence goes through the plugin's !historiaSay, so it costs no model
-        call and the words are exactly hers.
+        words go through the plugin's !historiaSay, so nothing costs a
+        model call and the sentence is exactly hers.
 
-        The clip is not decoration: mineflayer sends one chat packet per
-        line and a long string is dropped by the game, so a reply has to fit
-        the bubble whatever the prompt said.
+        A reply longer than one bubble is split into two or three bubbles
+        rather than clipped: losing the end of a sentence is worse than
+        the game showing her own words as connected remarks.
         """
         if not self.minecraft.is_in_world():
             return
@@ -2441,23 +2444,27 @@ class ChatWindow(QMainWindow):
             return
 
         if self._game_said_this_turn:
-            # She already chose to speak in game herself this turn.
+            # Already spoken inside the world this turn.
             return
 
         if self._already_said_in_game(clean):
             return
 
-        # bridge.say owns the size rule (one game chat bubble, clipped by
-        # GAME_CHAT_LIMIT) and returns the sentence it actually sent.
-        said = self.minecraft.say(clean)
+        # bridge.say_bubbles owns the size rule (GAME_CHAT_LIMIT per
+        # bubble, broken at sentence ends) and returns the bubbles sent.
+        sent = self.minecraft.say_bubbles(clean)
 
-        if not said or said.startswith("("):
+        unfinished = [item for item in sent if str(item).startswith("(")]
+        if unfinished:
             self._append_minecraft_log(
-                f"Her reply stayed on the chat panel: {said}", "#f2c37c"
+                f"Her reply stayed on the chat panel: {unfinished[0]}",
+                "#f2c37c",
             )
-            return
 
-        self._remember_game_said(said)
+        for bubble in sent:
+            if str(bubble).startswith("("):
+                continue
+            self._remember_game_said(bubble)
 
     # --- both inputs, one conversation ---------------------
 
@@ -2767,12 +2774,10 @@ class ChatWindow(QMainWindow):
         self._pcm_chunks.clear()
         self._audio_sent_to_browser = False
 
-        self.messages = [
-            ChatMessage(
-                "system",
-                "You are a helpful local assistant.",
-            )
-        ]
+        # A new session starts with no messages at all. The seeded
+        # "helpful local assistant" line is gone for the same reason it
+        # was dropped at startup: it contradicts the character.
+        self.messages = []
 
         # Minecraft is deliberately untouched: resetting the chat does not
         # mean leaving the world. Close it from the Gaming tab instead.
@@ -3967,6 +3972,8 @@ class ChatWindow(QMainWindow):
         # body is standing there.
         self._mirror_reply_in_game(reply)
 
+        self._report_turn_cost()
+
         self.tts.finish_response()
 
         self.restore_buttons()
@@ -3997,6 +4004,37 @@ class ChatWindow(QMainWindow):
                 self._message_text(user_message),
                 reply,
             )
+
+    def _report_turn_cost(self) -> None:
+        """One line about what the turn cost, when it cost something.
+
+        Rounds and tool names are the loop metric. A plain answer is one
+        model call and no tools; that is silent. Anything beyond that is
+        written where it can be checked, so "is she looping?" is a question
+        with a readable answer instead of something to guess at from her
+        tone.
+        """
+        rounds = getattr(self.agent, "last_rounds", 0)
+        tools = list(getattr(self.agent, "last_tool_names", []) or [])
+        guard = str(getattr(self.agent, "last_guard", "") or "")
+
+        if rounds <= 1 and not tools and not guard:
+            return
+
+        line = (
+            f"turn: {rounds} round(s), "
+            f"{', '.join(tools) if tools else 'no tools'}"
+        )
+        if guard:
+            line += f", stopped by {guard}"
+
+        if self.minecraft.is_in_world():
+            # The Gaming tab already owns everything game-shaped.
+            self._append_minecraft_log(line, "#858b99")
+        elif guard:
+            # Outside the game, only a guard that had to end a turn is worth
+            # interrupting the chat with.
+            self.append_system_message(line)
 
     # ========================================================
     # ERROR
@@ -4277,7 +4315,12 @@ class ChatWindow(QMainWindow):
 
     def populate_character_folder_combo(self) -> None:
         """List every character folder found in avatar/, plus the saved
-        folder when it points somewhere else."""
+        folder when it points somewhere else.
+
+        ``avatar/system`` and ``avatar/prompt_old`` hold app files rather
+        than a character, and an empty folder is of no use either, so
+        ``is_character_dir`` decides what counts as a character.
+        """
         self.character_folder_combo.clear()
 
         if self.avatar_root.is_dir():
@@ -4285,7 +4328,7 @@ class ChatWindow(QMainWindow):
                 self.avatar_root.iterdir(),
                 key=lambda p: p.name.lower(),
             ):
-                if folder.is_dir():
+                if LlamaCppClient.is_character_dir(folder):
                     self.character_folder_combo.addItem(
                         folder.name,
                         str(folder),

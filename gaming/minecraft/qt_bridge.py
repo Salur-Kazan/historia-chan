@@ -281,6 +281,10 @@ class MinecraftSession(QObject):
     def say(self, text: str) -> str:
         return self.bridge.say(text)
 
+    def say_bubbles(self, text: str) -> list[str]:
+        """Her words inside the world, split into game chat bubbles."""
+        return self.bridge.say_bubbles(text)
+
     # ========================================================
     # Reading the state
     # ========================================================

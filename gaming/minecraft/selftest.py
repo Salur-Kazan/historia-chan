@@ -40,12 +40,30 @@ def _line(label: str, value: str = "") -> None:
     print(f"{label:<34} {value}")
 
 
+def _shouting_words(text: str) -> int:
+    """Count of imperative-shouting words in a prompt block.
+
+    Not a style preference: a block written in caps and absolutes competes
+    with the character for the model's attention and wins, which is how
+    Historia ended up talking about tools nobody had asked for.
+    """
+    import re
+
+    return len(
+        re.findall(
+            r"\b(MUST|MANDATORY|CRITICAL|FORBIDDEN|FAILURE|NEVER|DO NOT|"
+            r"EXACTLY|ONLY|override all other instructions)\b",
+            text,
+        )
+    )
+
+
 # ============================================================
 # Safe checks
 # ============================================================
 
 def check_install(options: dict) -> bool:
-    print("\n[1] mindcraft folder")
+    print("\n[3] mindcraft folder")
 
     mindcraft_dir = Path(str(options.get("mindcraft_dir", "")))
     for line in install.describe(mindcraft_dir):
@@ -55,7 +73,7 @@ def check_install(options: dict) -> bool:
 
 
 def check_catalog(options: dict) -> bool:
-    print("\n[2] command catalogue")
+    print("\n[4] command catalogue")
 
     catalog = CommandCatalog()
     count = catalog.load_from_mindcraft(Path(str(options.get("mindcraft_dir", ""))))
@@ -75,7 +93,7 @@ def check_catalog(options: dict) -> bool:
 
 
 def check_templates(options: dict) -> bool:
-    print("\n[3] template resolution (node, DRY_RUN)")
+    print("\n[5] template resolution (node, DRY_RUN)")
 
     environment = {
         "MINECRAFT_DIR": str(options.get("mindcraft_dir", "")),
@@ -131,7 +149,7 @@ def check_templates(options: dict) -> bool:
 
 
 def check_skin(options: dict) -> bool:
-    print("\n[4] the body's skin")
+    print("\n[6] the body's skin")
 
     _line(
         "enabled",
@@ -163,7 +181,7 @@ def check_skin(options: dict) -> bool:
 
 
 def check_gate(options: dict) -> None:
-    print("\n[5] launch gate")
+    print("\n[7] launch gate")
 
     host = str(options.get("minecraft_host", "127.0.0.1"))
     port = int(options.get("minecraft_port", 55916))
@@ -192,7 +210,7 @@ def check_gate(options: dict) -> None:
 # ============================================================
 
 def run_round_trip(options: dict) -> bool:
-    print("\n[6] round trip")
+    print("\n[8] round trip")
 
     bridge = MinecraftBridge(options)
 
@@ -265,6 +283,178 @@ def run_round_trip(options: dict) -> bool:
 
 
 # ============================================================
+# Prompt and loop guards
+# ============================================================
+
+def check_prompt(options: dict) -> bool:
+    """What the model actually reads, and how loud it is.
+
+    The complaint this guards against is the tool rules shouting over the
+    character: so the checks are that the notes stay quiet, that the game
+    text is absent when there is no body, and that the reference matches
+    what the game accepts.
+    """
+    from llm.client import LlamaCppClient
+    from gaming.minecraft import prompt as mc_prompt
+
+    print("\n[1] prompt assembly")
+
+    client = LlamaCppClient()
+    plain = client._build_messages([{"role": "user", "content": "hi"}])
+    plain_text = "\n\n".join(
+        m["content"] for m in plain if m["role"] == "system"
+    )
+
+    _line("chat prompt chars", str(len(plain_text)))
+    _line("game text in plain chat", "no" if "Minecraft" not in plain_text else "YES (bad)")
+
+    note = client._read_system_note(client.TOOLS_NOTE_FILENAME)
+    _line("tools note", f"{len(note)} chars" if note else "missing")
+
+    catalog = CommandCatalog()
+    catalog.load_from_mindcraft(Path(str(options.get("mindcraft_dir", ""))))
+    block = mc_prompt.command_rules(catalog, "Historia", "Salur_Kazan29")
+    _line("game block chars", str(len(block)))
+    _line("commands in reference", str(len(catalog.documented_names())))
+
+    shouting = _shouting_words(block) + _shouting_words(note)
+    _line("shouting words in notes", str(shouting))
+
+    ok = (
+        "Minecraft" not in plain_text
+        and bool(note)
+        and shouting == 0
+        and len(block) < 6000
+    )
+
+    denied = ("!newAction", '!restart', "!goal", "!clearChat")
+    for name in denied:
+        accepted, reason, _ = catalog.validate(name)
+        _line(f"{name} denied", "yes" if not accepted else "NO (bad)")
+        ok = ok and not accepted
+
+    hidden = "!historiaSay"
+    _line(
+        f"{hidden} hidden from reference",
+        "yes" if hidden not in catalog.documented_names() else "NO (bad)",
+    )
+    ok = ok and hidden not in catalog.documented_names()
+
+    # A denied or hidden command must not break the ones she does use.
+    for name in ("!collectBlocks", "!attackPlayer", "!stats"):
+        accepted, _, _ = catalog.validate(f"{name}(\"x\", 1)")
+        _line(f"{name} still usable", "yes" if accepted else "depends on args")
+
+    return ok
+
+
+def check_loop_guards() -> bool:
+    """The agent loop, against a scripted model.
+
+    No server needed: the point is the shape of a turn. Chit-chat must end
+    in one call with nothing executed, a repeated call must not run twice,
+    and two failures must stop the search instead of feeding it back.
+    """
+    from llm.agent import WebAgent
+
+    print("\n[2] agent loop guards")
+
+    class Scripted:
+        def __init__(self, script):
+            self.script = list(script)
+            self.calls = 0
+
+        def chat_with_tools(self, messages, tools=None, extra_guideline=None):
+            self.calls += 1
+            if not self.script:
+                return {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant", "content": "an answer",
+                        }
+                    }]
+                }
+            reply = self.script.pop(0)
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": reply.get("content") or None,
+                        "tool_calls": reply.get("tool_calls"),
+                    }
+                }]
+            }
+
+    def turn(script, failing=False):
+        agent = WebAgent.__new__(WebAgent)
+        agent.client = Scripted(script)
+        agent.tools, agent.extra_tools, agent.extra_guideline = [], [], ""
+        agent.extra_dispatch, agent.web = None, None
+
+        ran: list[str] = []
+
+        def fake_run(name, args):
+            ran.append(name)
+            return (
+                f"{name} failed" if failing else f"result of {name}"
+            )
+
+        agent._run_tool = fake_run
+        text = "".join(agent._turn([{"role": "user", "content": "hi"}]))
+        return text, ran, agent.client.calls
+
+    def call(name, **args):
+        import json as _json
+
+        return [
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": _json.dumps(args),
+                },
+            }
+        ]
+
+    text, ran, calls = turn([{"content": "hello, I am fine."}])
+    _line("chit-chat rounds", f"{calls} calls, {len(ran)} tools")
+    ok = calls == 1 and not ran
+
+    text, ran, calls = turn(
+        [{"tool_calls": call("minecraft_query", command="!inventory")},
+         {"content": "nine planks"}]
+    )
+    _line("one tool round", f"{calls} calls, {ran}")
+    ok = ok and ran == ["minecraft_query"]
+
+    text, ran, calls = turn(
+        [{"tool_calls": call("minecraft_query", command="!inventory")},
+         {"tool_calls": call("minecraft_query", command="!inventory")}]
+    )
+    _line("same call twice", f"{len(ran)} executed, {calls} calls")
+    ok = ok and len(ran) == 1
+
+    text, ran, calls = turn(
+        [{"tool_calls": call("web_read_page", url="a")},
+         {"tool_calls": call("web_read_page", url="b")},
+         {"tool_calls": call("web_read_page", url="c")}],
+        failing=True,
+    )
+    _line("two failures in a row", f"{len(ran)} executed, {calls} calls")
+    ok = ok and len(ran) == 2 and calls <= 4
+
+    text, ran, calls = turn(
+        [{"content": "<function=web_search>\n{\"query\": \"x\"}\n</function>"},
+         {"content": "found it"}]
+    )
+    _line("text-shaped call", f"{ran} executed")
+    ok = ok and ran == ["web_search"]
+
+    return ok
+
+
+# ============================================================
 # Entry
 # ============================================================
 
@@ -290,7 +480,12 @@ def main(argv: list[str] | None = None) -> int:
 
     _line("options file", str(minecraft_options_file()))
 
+    # The prompt and the loop guards come first: they matter even with no
+    # Minecraft world anywhere, and a game setup failure must not hide
+    # a prompt problem.
     results = [
+        check_prompt(options),
+        check_loop_guards(),
         check_install(options),
         check_catalog(options),
         check_templates(options),

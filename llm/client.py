@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -8,6 +9,8 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -22,71 +25,31 @@ class LlamaCppConfig:
         "local-model",
     )
 
-    timeout: float = 240.0
+    #: A stuck round should end as an error the app can show, not hang
+    #: until the user kills the server out of frustration.
+    timeout: float = 120.0
 
 
-# ──────────────────────────────────────────────────
-# Tool-call format we force the model to use in text.
-# We do NOT rely on the API's structured `tool_calls`
-# field because many local models / llama.cpp builds
-# don't implement it correctly.
-# ──────────────────────────────────────────────────
-
-TOOL_CALL_FORMAT_INSTRUCTION = """
-TOOL USAGE — CRITICAL INSTRUCTIONS:
-
-You have these tools available. When you need to use one, you MUST output
-EXACTLY this format as your ENTIRE response (no other text in the same message):
-
-<function=TOOL_NAME>
-{"param1": "value1", "param2": "value2"}
-</function>
-
-Available tools:
-
-1. web_search — Search the internet.
-   Parameters: {"query": "your search query"}
-
-2. web_read_page — Fetch a webpage and get its text.
-   Parameters: {"url": "https://example.com"}
-
-3. web_extract_info — Fetch a page focused on a topic.
-   Parameters: {"url": "https://example.com", "topic": "what to look for"}
-
-4. web_summarize — Fetch multiple pages for summarisation.
-   Parameters: {"urls": ["https://a.com", "https://b.com"]}
-
-5. web_compare — Fetch multiple pages for comparison.
-   Parameters: {"urls": ["https://a.com", "https://b.com"], "topic": "comparison topic"}
-
-6. web_search_videos — Search YouTube for a song or video.
-   Parameters: {"query": "Mili world.execute"}
-
-RULES:
-- If you do NOT know an answer, you MUST call web_search. Do not guess.
-- Do NOT say "I'll search", "Let me check", "Rather than guess I'll verify".
-  Just OUTPUT THE TOOL CALL. Nothing else in that message.
-- The tool call format above is MANDATORY. Use it exactly.
-- After you receive the tool result (it will appear as a new message), then answer the user naturally.
-- You may call multiple tools across multiple turns.
-- NEVER invent URLs or links. If you don't have them, search first.
-- For songs, music videos or any YouTube request, use web_search_videos, NOT web_search.
-- Search queries must be SHORT keyword lists (2-6 words): no full sentences, no punctuation.
-  "Mili - world.execute(me);" becomes "Mili world.execute".
-- If a search returns nothing useful, rephrase with different keywords and search again
-  before giving up.
-
-EXAMPLE:
-User: "What's the capital of France?"
-You: Paris. (you know this, no tool needed)
-
-User: "Give me the YouTube link for Mili - world.execute(me);"
-You: <function=web_search>
-{"query": "Mili world.execute official music video YouTube"}
-</function>
-
-(That is your ENTIRE response. No preamble. No "let me search". Just the call.)
-"""
+# ------------------------------------------------------------------
+# How the system prompt is put together
+#
+#   1. avatar/<character>/*.txt    who she is            personality
+#   2. avatar/system/*.txt         what she can reach    equipment
+#   3. a subsystem's own block      the game block, live command list
+#   4. per-request system messages  memories, Chat Instructions panel
+#
+# The character comes first: she should read the notes the way a person
+# reads a manual, not as a description of herself. The notes are kept
+# short and plainly worded on purpose. A block written in caps and
+# absolutes ("MANDATORY", "NEVER", "override all other instructions")
+# competes with the personality for the model's attention and wins,
+# which is how she began talking about tools nobody had asked for.
+#
+# There is no text tool-call format in here. This server does structured
+# tool calling by itself (see chat_with_tools), so the format never
+# needs describing in prose. llm/agent.py keeps a silent parser for the
+# <function=...> shape in case a model writes one anyway.
+# ------------------------------------------------------------------
 
 
 class LlamaCppClient:
@@ -95,10 +58,20 @@ class LlamaCppClient:
     #: explicitly selected by the user.
     DEFAULT_CHARACTER_DIRNAME = "historia"
 
-    #: Markers that identify the tool-guideline file. The guideline is
-    #: loaded once from the avatar root for every character, so it is
-    #: skipped while scanning a character folder.
-    TOOL_GUIDELINE_MARKER = "toolguideline"
+    #: Folders inside ``avatar/`` that are not characters: the session
+    #: notes (``avatar/system``) and the rollback copy
+    #: (``avatar/prompt_old``). Both UIs list the folders they find in
+    #: ``avatar/``, so they ask ``is_character_dir`` instead of offering
+    #: every directory, including an empty one.
+    RESERVED_CHARACTER_DIRS: frozenset[str] = frozenset(
+        {"system", "prompt_old"}
+    )
+
+    #: The session note added while at least one tool is live. The game
+    #: note (``avatar/system/game.txt``) is read by
+    #: ``gaming/minecraft/prompt.py``, which appends the live command
+    #: reference to it.
+    TOOLS_NOTE_FILENAME = "tools.txt"
 
     def __init__(
         self,
@@ -127,6 +100,15 @@ class LlamaCppClient:
     @property
     def using_default_character(self) -> bool:
         return self.character_dir is None
+
+    @property
+    def system_notes_dir(self) -> Path:
+        """``avatar/system``: the fixed notes that are not personality.
+
+        A property rather than a constant so the prompt report (or a
+        test) can point it somewhere else.
+        """
+        return self.avatar_dir / "system"
 
     # ========================================================
     # STRIP THINKING / REASONING FROM MODEL OUTPUT
@@ -166,20 +148,32 @@ class LlamaCppClient:
     # AVATAR / CHARACTER PROMPT
     # ========================================================
 
-    @staticmethod
-    def _is_tool_guideline(path: Path) -> bool:
-        """True if the file is the shared tool-guideline file.
+    @classmethod
+    def is_character_dir(cls, path: Path) -> bool:
+        """True when ``path`` is a character folder.
 
-        The guideline is loaded separately (once) from the avatar root
-        for every character, so it must be skipped while scanning a
-        character folder.
+        Reserved names are skipped, and a folder holding no prompt files
+        is not offered either: selecting one only ends in the
+        "no character prompt files were found" error, so listing it
+        would be a trap.
         """
-        return LlamaCppClient.TOOL_GUIDELINE_MARKER in path.name.lower()
+        if not path.is_dir():
+            return False
+        if path.name.lower() in cls.RESERVED_CHARACTER_DIRS:
+            return False
+        try:
+            has_prompt = any(
+                entry.is_file() and entry.suffix.lower() == ".txt"
+                for entry in path.iterdir()
+            )
+        except OSError:
+            return False
+        return has_prompt
 
     def _read_character_folder(self, folder: Path) -> list[str]:
         """Read every text file in a character folder (sorted by name).
 
-        Skips sub-folders and the shared tool-guideline file.
+        Skips sub-folders.
 
         Raises a ``FileNotFoundError`` / ``RuntimeError`` with a clear,
         user-facing message when the folder is missing or a file cannot
@@ -205,8 +199,6 @@ class LlamaCppClient:
         for path in entries:
             if not path.is_file():
                 continue
-            if self._is_tool_guideline(path):
-                continue
 
             try:
                 content = path.read_text(encoding="utf-8").strip()
@@ -221,49 +213,34 @@ class LlamaCppClient:
 
         return sections
 
-    def _read_tool_guideline(self) -> str | None:
-        """Return the shared tool-guideline text, if one exists in the
-        avatar root. The guideline is optional, so a missing file is not
-        an error."""
+    def _read_system_note(self, filename: str) -> str:
+        """Read one note from ``avatar/system/``.
+
+        Notes belong to the app rather than to a character, and each one
+        is optional: a missing or unreadable note is simply no note, so
+        a character can still talk.
+        """
+        path = self.system_notes_dir / filename
         try:
-            entries = sorted(
-                self.avatar_dir.iterdir(),
-                key=lambda p: p.name.lower(),
-            )
-        except OSError:
-            return None
-
-        for path in entries:
-            if path.is_file() and self._is_tool_guideline(path):
-                try:
-                    content = path.read_text(encoding="utf-8").strip()
-                except (OSError, UnicodeDecodeError):
-                    return None
-                if content:
-                    return content
-
-        return None
+            return path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return ""
 
     def load_avatar_prompt(self) -> str:
         """Load and combine the active character's definition files.
 
         The character files come from the selected character folder
-        (default: ``avatar/historia``). The shared tool-guideline file
-        is loaded once from the avatar root and appended for every
-        character.
+        (default: ``avatar/historia``). Nothing else is mixed in here:
+        the session notes are added by _build_messages, which keeps a
+        character definition about the character.
         """
         folder = self.active_character_dir
         sections = self._read_character_folder(folder)
 
         if not sections:
             raise RuntimeError(
-                f"No character prompt files were found in "
-                f"{folder}"
+                f"No character prompt files were found in {folder}"
             )
-
-        guideline = self._read_tool_guideline()
-        if guideline:
-            sections.append(guideline)
 
         return "\n\n".join(sections)
 
@@ -288,29 +265,71 @@ class LlamaCppClient:
             else:
                 other_messages.append(message)
 
-        combined_system = avatar_prompt
+        # Personality first, then the notes describing what is live right
+        # now, then the blocks the app rebuilds every request (memories,
+        # the Chat Instructions panel). Fixed text comes first so llama.cpp
+        # keeps its prompt cache warm; what changes per turn sits last.
+        sections: list[str] = [avatar_prompt]
 
-        if system_messages:
-            combined_system += (
-                "\n\n--- Additional system instructions ---\n\n"
-                + "\n\n".join(system_messages)
-            )
-
-        # Inject tool format instructions when tools are active.
-        # This is the KEY fix: the model gets explicit text-format
-        # instructions instead of relying on the API's `tools` field.
         if include_tools:
-            combined_system += "\n\n" + TOOL_CALL_FORMAT_INSTRUCTION
+            note = self._read_system_note(self.TOOLS_NOTE_FILENAME)
+            if note:
+                sections.append(note)
 
-            # A subsystem (Minecraft, later ones) can add its own rules right
-            # after the shared ones. Empty/None means nothing was registered.
+            # A subsystem (Minecraft now, others later) supplies its own
+            # block. Empty/None means nothing is registered, which is the
+            # whole point: with no world connected there is no game text
+            # in the prompt at all.
             if extra_guideline:
-                combined_system += "\n\n" + str(extra_guideline).strip()
+                sections.append(str(extra_guideline).strip())
+
+        sections.extend(system_messages)
 
         return [
-            {"role": "system", "content": combined_system},
+            {"role": "system", "content": "\n\n".join(sections)},
             *other_messages,
         ]
+
+    # ========================================================
+    # REQUESTS
+    # ========================================================
+
+    def _post(self, payload: dict, *, stream: bool = False):
+        """POST one chat-completion request, retrying a dead connection once.
+
+        llama.cpp comes back almost immediately, so one retry turns
+        "Historia froze, I killed the server" into a request that simply
+        works. Nothing streamed is ever replayed: a connection error
+        happens before the first byte arrives, and a failure in the middle
+        of a stream is left to the caller.
+
+        HTTP status errors are not retried; a 400/404 is a wrong setup,
+        not a hiccup, and retrying it would only hide the message.
+        """
+        url = f"{self.config.base_url}/chat/completions"
+
+        for attempt in (1, 2):
+            try:
+                response = requests.post(
+                    url,
+                    json=payload,
+                    stream=stream,
+                    timeout=self.config.timeout,
+                )
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+            ) as exc:
+                if attempt == 2:
+                    raise
+                logger.warning(
+                    "chat request failed (%s); retrying once", exc,
+                )
+                continue
+
+            response.encoding = "utf-8"
+            response.raise_for_status()
+            return response
 
     # ========================================================
     # NORMAL CHAT
@@ -327,13 +346,7 @@ class LlamaCppClient:
             "stream": False,
         }
 
-        response = requests.post(
-            f"{self.config.base_url}/chat/completions",
-            json=payload,
-            timeout=self.config.timeout,
-        )
-        response.encoding = "utf-8"
-        response.raise_for_status()
+        response = self._post(payload)
 
         data = response.json()
         content = data["choices"][0]["message"]["content"] or ""
@@ -354,14 +367,7 @@ class LlamaCppClient:
             "stream": True,
         }
 
-        response = requests.post(
-            f"{self.config.base_url}/chat/completions",
-            json=payload,
-            stream=True,
-            timeout=self.config.timeout,
-        )
-        response.encoding = "utf-8"
-        response.raise_for_status()
+        response = self._post(payload, stream=True)
 
         try:
             for line in response.iter_lines(decode_unicode=True):
@@ -394,34 +400,36 @@ class LlamaCppClient:
         tools: list[dict] | None = None,
         extra_guideline: str | None = None,
     ) -> dict:
-        """Send messages to the LLM with tool instructions in the system prompt.
+        """Send messages to the LLM while tools are live.
 
-        We still pass `tools` to the API (in case the model/server does
-        support it), but we ALSO inject the format into the system prompt
-        so the model has a text-based fallback it can rely on.
+        The tools are passed to the API, which is how this server answers
+        them: the format is never described in the prompt. ``extra_guideline``
+        is the one block a subsystem adds (the Minecraft note plus the
+        live command reference) and only exists while that subsystem is
+        running.
+
+        Temperature sits at 0.35, not near zero. A very low temperature
+        makes a local model repeat the exact same tokens, which is how a
+        tool round turns into the same call over and over.
         """
         payload: dict = {
             "model": self.config.model,
+            # The note about tools appears exactly when something is
+            # registered. _plain_answer() sends no tools on purpose, so
+            # its prompt has no tool text in it either.
             "messages": self._build_messages(
                 messages,
-                include_tools=True,
+                include_tools=bool(tools) or bool(extra_guideline),
                 extra_guideline=extra_guideline,
             ),
-            "temperature": 0.1,  # Low temp = deterministic tool calls
+            "temperature": 0.35,
             "stream": False,
         }
 
-        # Include tools in the payload IF provided (some servers handle it)
         if tools:
             payload["tools"] = tools
 
-        response = requests.post(
-            f"{self.config.base_url}/chat/completions",
-            json=payload,
-            timeout=self.config.timeout,
-        )
-        response.encoding = "utf-8"
-        response.raise_for_status()
+        response = self._post(payload)
 
         data = response.json()
         message = data["choices"][0]["message"]

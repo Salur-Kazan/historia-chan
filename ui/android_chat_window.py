@@ -483,9 +483,10 @@ class AndroidChatWindow(QMainWindow):
         # --- Long-term memory: no LanceDB backend on Android yet ---
         self._memory_available = False
 
-        self.messages: list[ChatMessage] = [
-            ChatMessage("system", "You are a helpful local assistant."),
-        ]
+        # No seeded system message: the character definition loaded by
+        # LlamaCppClient already says who she is, and a generic
+        # "helpful local assistant" line would contradict it.
+        self.messages: list[ChatMessage] = []
 
         self.worker: ChatWorker | None = None
 
@@ -1210,9 +1211,7 @@ class AndroidChatWindow(QMainWindow):
         self.tts.stop()
         self._pcm_reset()
 
-        self.messages = [
-            ChatMessage("system", "You are a helpful local assistant."),
-        ]
+        self.messages = []
 
         self.chat_view.clear()
         self.append_system_message("Chat reset.")
@@ -1570,7 +1569,12 @@ class AndroidChatWindow(QMainWindow):
             combo.setCurrentIndex(index)
 
     def populate_character_folder_combo(self) -> None:
-        """List every character folder found in the bundled avatar/."""
+        """List every character folder found in the bundled avatar/.
+
+        ``avatar/system`` and ``avatar/prompt_old`` hold app files rather
+        than a character, and an empty folder is of no use either, so
+        ``is_character_dir`` decides what counts as a character.
+        """
         self.character_folder_combo.clear()
 
         if self.avatar_root.is_dir():
@@ -1578,7 +1582,7 @@ class AndroidChatWindow(QMainWindow):
                 self.avatar_root.iterdir(),
                 key=lambda p: p.name.lower(),
             ):
-                if folder.is_dir():
+                if LlamaCppClient.is_character_dir(folder):
                     self.character_folder_combo.addItem(
                         folder.name,
                         str(folder),

@@ -1,99 +1,108 @@
-"""The Minecraft instruction block for Historia's prompt.
+"""The Minecraft half of Historia's prompt.
 
-Written in the same voice as ``avatar/09-tool_guideline.txt``: the model is
-told to act with a command instead of describing an action, because a
-sentence like "I will follow you" does nothing in the game.
+Both pieces exist only while her body is actually in the world
+(``MinecraftSession.is_in_world``), so a normal chat carries no game text,
+no game tools and no game vocabulary.
 
-Two separate pieces live here on purpose.
+``command_rules()``
+    The fixed note, read from ``avatar/system/game.txt`` so its tone can
+    be edited without touching code, followed by the command reference.
+    The reference is read out of mindcraft's own command definitions, so
+    what the model is shown and what the game accepts cannot drift apart.
 
-``command_rules()`` is the syntax and discipline block. It only appears while
-the body is connected, because mentioning commands Historia cannot use
-invites the model to invent them.
+``mode_notice()``
+    The persona half: telling Historia she is standing in a world right
+    now, and that what the user says may mean "make my body do this".
+    Still off by default (see ``persona_notice`` in
+    ``config/minecraft_options.json``) until the behaviour work that uses
+    it is done.
 
-``mode_notice()`` is the persona half — telling Historia she is standing in a
-world right now, and that what the user says may mean "make my body do this".
-The plan keeps this off until the behaviour work that uses it is done, so it
-returns an empty string until ``persona_notice`` is ticked in
-``config/minecraft_options.json``.
+There is exactly one way to act: the minecraft tools. Commands written
+into a chat message are never executed, because mindcraft runs with
+``max_commands: 0`` (its own LLM loop is off, see
+``mindcraft/overrides.json``) and a command arriving as ordinary chat
+text is just text. The old rules told her the opposite, which is how she
+came to announce a collection that never happened.
 """
 
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 
 logger = logging.getLogger(__name__)
 
 
-QUERY_COMMANDS: tuple[str, ...] = (
-    "!stats",
-    "!inventory",
-    "!nearbyBlocks",
-    "!entities",
-    "!craftable",
-    "!savedPlaces",
-)
+#: ``avatar/system/game.txt`` - the editable, tone-critical half.
+NOTE_FILENAME = "game.txt"
+
+NOTE_FALLBACK = """Historia has a body in a Minecraft world right now.
+
+minecraft_command and minecraft_query are how that body moves, looks around
+and changes the world. A sentence written in chat does not move it; the body
+only does what a tool call tells it to do. minecraft_command sends a command,
+minecraft_query reads the world without changing it.
+
+Look before acting, then act once. When she does not know what is around the
+body, she reads first with a query, then acts on the answer.
+
+Commands take real time. A walk, a craft, a collection keeps running after
+she sent it, and the game answers when it finishes. Repeating a command she
+already sent is the most common way to get stuck, so she waits for the answer
+instead of sending it again.
+
+What she says in the world arrives as chat bubbles, and one bubble reads
+best at about 200 characters. The app splits a longer reply into more bubbles,
+so she can talk as long as she wants. She just does not need to narrate the
+game back, list numbers the game already reported, or repeat the question;
+one or two natural sentences usually fit the moment.
+"""
+
+
+def _note() -> str:
+    """The fixed game note.
+
+    Read from ``avatar/system/game.txt`` when it is there, otherwise the
+    built-in text below. A missing note is not an error; the game block
+    still has to describe the commands.
+    """
+    path = Path(__file__).resolve().parents[2] / "avatar" / "system" / NOTE_FILENAME
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        logger.info("game note not readable at %s, using the built-in text", path)
+        return NOTE_FALLBACK
+    return text or NOTE_FALLBACK
 
 
 def command_rules(catalog, bot_name: str, player_name: str) -> str:
-    """Rules + the live command reference.
+    """The game note + the live command reference.
 
-    The reference is read out of mindcraft's own command definitions, so
-    what the model is shown and what the game accepts can't drift apart.
+    The reference comes from mindcraft's own command definitions, so a
+    command is never offered that the game would reject.
     """
-    reference = catalog.docs() if catalog is not None else ""
+    parts: list[str] = [_note()]
 
     known_player = (
-        f"Your in-game name for the person you are talking to is: {player_name}"
+        f"A command that needs a person uses that person's in-game username; "
+        f"the app currently believes it is {player_name}."
         if player_name
         else (
-            "You do not know the other player's in-game name yet. "
-            "Use !entities to find it before any command that needs a player name."
+            "The username of the person she is talking to is not known yet. "
+            "minecraft_query with !entities says who is in the world."
         )
     )
 
-    return f"""MINECRAFT RULES (MANDATORY while the body is connected):
+    parts.append(
+        f"Her own body in the world is named {bot_name}. " + known_player
+    )
 
-Historia has a body inside Minecraft. Commands are how it moves, uses items
-and changes the world. They are not descriptions of actions.
+    reference = catalog.docs() if catalog is not None else ""
+    if reference:
+        parts.append("COMMAND REFERENCE\n" + reference)
 
-1. DO NOT write "I'll follow you", "Let me build", "Sure, I'll go over there".
-   Those do nothing. Either output the command, or answer in words only.
-
-2. ONE command per message. mindcraft stops reading after the first one, so
-   trailing commands are silently thrown away.
-
-3. Use double quotes for text arguments, and mindcraft's types exactly:
-   !collectBlocks("oak_log", 5)   !setMode("hunting", false)   !goToPlayer("{bot_name}", 3)
-   An unquoted word is invisible to the game and shows up as a wrong
-   argument count.
-
-4. When you do not know the world, look first, then act:
-   {', '.join(QUERY_COMMANDS)}
-   A query is a command too: send it, read the answer, then act on it.
-
-5. Commands take real time. A walk, a build, a craft keeps running after you
-   sent it. The game answers when it finishes; treat "action still running"
-   as normal and do not repeat the command.
-
-6. Your own body is named {bot_name}. Commands that target a person need that
-   person's in-game username. {known_player}
-
-7. !newAction is forbidden: it runs generated code on this computer.
-
-8. Your normal reply IS said inside the game for you, as one chat bubble, once
-   you finish typing it. Do not narrate the game back to the user and do not
-   call minecraft_say for something you already wrote; that tool is only for
-   an extra line you want visible in the world and not in the chat.
-
-9. You are in a game, not a classroom. Say what you did in one or two short
-   sentences, under 200 characters: no step-by-step explanation, no list of
-   numbers the game already reported, no repeating what the user asked. If
-   nothing happened, say that in a few words instead of explaining a plan.
-
-COMMAND REFERENCE:
-{reference}
-"""
+    return "\n\n".join(part for part in parts if part.strip())
 
 
 def mode_notice(session, options: dict, bot_name: str = "Historia") -> str:
@@ -104,7 +113,10 @@ def mode_notice(session, options: dict, bot_name: str = "Historia") -> str:
     if session is None:
         return ""
 
-    if not getattr(session, "is_active", False):
+    # A method, not an attribute: asking for it truthy would be true for
+    # every session, which is how a body that has not joined yet ended up
+    # described as present.
+    if not session.is_in_world():
         return ""
 
     snapshot = session.snapshot()
@@ -121,9 +133,9 @@ def mode_notice(session, options: dict, bot_name: str = "Historia") -> str:
     # everything after it on every turn.
     return f"""YOU ARE PLAYING MINECRAFT RIGHT NOW.
 
-You have a body in a Minecraft world. The user you talk to can also speak to you
-inside that world; anything prefixed with their in-game username came from there,
-not from this chat.
+You have a body in a Minecraft world. The user you talk to can also speak
+to you inside that world; anything prefixed with their in-game username
+came from there, not from this chat.
 
 Because you are embodied: an instruction like "come here", "build that",
 "hand me the wood" is a request to move or use that body, not something to

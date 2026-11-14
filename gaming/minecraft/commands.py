@@ -51,8 +51,76 @@ ARGUMENT_PATTERN = re.compile(
 DENIED_COMMANDS: frozenset[str] = frozenset(
     {
         "!newAction",
+        # Kills the mindcraft agent process: her body disappears and the
+        # bridge dies with it.
+        "!restart",
+        # Starts mindcraft's own self-prompting loop, a second brain running
+        # beside Historia. max_commands: 0 is what keeps that loop off, and
+        # this command is the one way back in.
+        "!goal",
+        # Wipes the agent's own chat history. It has no use for a body
+        # whose words come from the bridge, and it is the kind of thing
+        # that silently breaks a session.
+        "!clearChat",
     }
 )
+
+# Shown to the model or not. These work if Historia asks for them correctly;
+# they are left out of the reference because they are mindcraft's own
+# machinery rather than things a companion body should be reaching for,
+# and anything listed is something the model will try to use.
+# Kept separate from DENIED_COMMANDS on purpose: hiding is not the same
+# as forbidding, so a deliberate command still runs.
+HIDDEN_FROM_DOCS: frozenset[str] = frozenset(
+    {
+        "!help",              # dumps mindcraft's whole manual as a tool result
+        "!stfu",              # silences mindcraft's agent, not Historia
+        "!startConversation", # mindcraft's conversation manager (bots only)
+        "!endConversation",
+        "!historiaSay",       # used by the bridge to mirror her reply
+    }
+)
+
+#: Why each denied command is refused. The wording reaches Historia as
+# the tool's answer, so it should say what went wrong rather than repeat
+# one sentence for every case.
+DENIED_REASONS: dict[str, str] = {
+    "!newAction": "it runs code on this computer",
+    "!restart": "it kills the body itself",
+    "!goal": "it starts mindcraft's own agent loop beside Historia",
+    "!clearChat": "it wipes mindcraft's own chat history",
+}
+
+#: Groups for the reference: what a command is for. A grouped list is both
+#: shorter and easier for a small model to use than 45 lines in alphabetical
+#: order, and a command with no group is listed under "other" so nothing
+#: silently disappears from the reference.
+COMMAND_GROUPS: dict[str, tuple[str, ...]] = {
+    "look at the world": (
+        "!stats", "!inventory", "!nearbyBlocks", "!entities",
+        "!craftable", "!savedPlaces", "!modes", "!viewChest",
+    ),
+    "move": (
+        "!followPlayer", "!goToPlayer", "!goToCoordinates",
+        "!goToRememberedPlace", "!moveAway", "!stay", "!goToBed",
+        "!rememberHere", "!searchForBlock", "!searchForEntity",
+    ),
+    "work with the world": (
+        "!collectBlocks", "!placeHere", "!digDown", "!craftRecipe",
+        "!getCraftingPlan", "!equip", "!consume", "!discard",
+        "!putInChest", "!takeFromChest", "!clearFurnace", "!smeltItem",
+        "!givePlayer", "!activate", "!setMode",
+    ),
+    "fight": (
+        "!attack", "!attackPlayer",
+    ),
+    "look at a person": (
+        "!lookAtPlayer", "!lookAtPosition", "!dancePoping", "!searchWiki",
+    ),
+    "stop and pause": (
+        "!stop", "!endGoal",
+    ),
+}
 
 # Kept in sync with "blocked_actions" in mindcraft/overrides.json.
 BLOCKED_COMMANDS: frozenset[str] = frozenset(
@@ -182,19 +250,51 @@ class CommandCatalog:
         return self.specs.get(_normalize(name))
 
     def docs(self, max_commands: int | None = None) -> str:
-        """A compact reference for the prompt: name, syntax, one-line meaning."""
+        """A compact reference for the prompt: name, syntax, one-line meaning.
+
+        Grouped by what a command is for, with ``HIDDEN_FROM_DOCS`` left
+        out. The text is what the model reads as "what I can do", so a
+        command that appears here is a command it will try to use, and
+        one it needs but cannot see is a command it will guess at.
+        """
+        listed = self.documented_names()
+
         lines: list[str] = []
+        seen: set[str] = set()
 
-        for name in self.usable_names():
-            spec = self.specs[name]
-            syntax = ", ".join(spec.param_names)
-            usage = f"{spec.name}({syntax})" if syntax else spec.name
-            lines.append(f"- {usage}: {spec.description}")
+        for group, names in COMMAND_GROUPS.items():
+            members = [name for name in names if name in listed]
+            if not members:
+                continue
+            lines.append(f"{group}:")
+            for name in sorted(members):
+                lines.append(f"    {self._usage_line(name)}")
+            seen.update(members)
 
-            if max_commands is not None and len(lines) >= max_commands:
+            if max_commands is not None and len(seen) >= max_commands:
                 break
 
+        rest = sorted(name for name in listed if name not in seen)
+        if rest:
+            lines.append("other:")
+            for name in rest:
+                lines.append(f"    {self._usage_line(name)}")
+
         return "\n".join(lines)
+
+    def documented_names(self) -> list[str]:
+        """What the reference shows: usable and not hidden."""
+        return [
+            name
+            for name in self.usable_names()
+            if name not in HIDDEN_FROM_DOCS
+        ]
+
+    def _usage_line(self, name: str) -> str:
+        spec = self.specs[name]
+        syntax = ", ".join(spec.param_names)
+        usage = f"{spec.name}({syntax})" if syntax else spec.name
+        return f"- {usage}: {spec.description}"
 
     # ========================================================
     # Parsing what the model wrote
@@ -278,7 +378,10 @@ class CommandCatalog:
             ), parsed
 
         if name in DENIED_COMMANDS:
-            return False, f"{name} is not allowed: it runs code on this computer.", parsed
+            reason = DENIED_REASONS.get(
+                name, "it is not something this body should do",
+            )
+            return False, f"{name} is not allowed: {reason}.", parsed
 
         if name in BLOCKED_COMMANDS:
             return False, f"{name} is disabled in the Minecraft settings.", parsed

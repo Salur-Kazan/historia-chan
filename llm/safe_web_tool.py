@@ -913,10 +913,20 @@ def get_tool_schemas() -> list[dict]:
             "function": {
                 "name": "web_search",
                 "description": (
-                    "Search the general web. Returns titles, URLs and snippets. "
-                    "For songs or videos use web_search_videos instead. "
-                    "Keep queries short: 2-6 keywords, no punctuation."
+                    "Looks something up on the web and returns titles, urls "
+                    "and snippets. A few plain keywords find better results "
+                    "than a whole sentence."
                 ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "A few keywords.",
+                        },
+                    },
+                    "required": ["query"],
+                },
             },
         },
         {
@@ -924,16 +934,16 @@ def get_tool_schemas() -> list[dict]:
             "function": {
                 "name": "web_search_videos",
                 "description": (
-                    "Search YouTube for videos. USE THIS (not web_search) whenever the user "
-                    "asks for a song, music video, clip, or any YouTube video. "
-                    "Keep the query short: 2-5 keywords, e.g. 'Mili world.execute'."
+                    "Finds videos and songs on YouTube, which is where a song, a "
+                    "clip or a music video is worth looking. A few keywords are "
+                    "enough."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "Short video search query (2-5 keywords).",
+                            "description": "A few keywords, e.g. 'Mili world.execute'.",
                         },
                     },
                     "required": ["query"],
@@ -944,7 +954,7 @@ def get_tool_schemas() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "web_read_page",
-                "description": "Fetch a web page and return its text content (sanitised).",
+                "description": "Reads one page and returns its text.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -961,7 +971,7 @@ def get_tool_schemas() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "web_extract_info",
-                "description": "Fetch a page and return its content focused on a specific topic.",
+                "description": "Reads one page and returns the part relevant to one topic.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -982,7 +992,7 @@ def get_tool_schemas() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "web_summarize",
-                "description": "Fetch multiple web pages and return their content for summarisation.",
+                "description": "Reads up to five pages and returns their content to summarise.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1000,7 +1010,7 @@ def get_tool_schemas() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "web_compare",
-                "description": "Fetch multiple web pages on a topic and return their content for comparison.",
+                "description": "Reads up to five pages on one topic and returns them side by side.",
                 "parameters": {
                     "type": "object",
                     "properties": {

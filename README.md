@@ -27,11 +27,17 @@ another `setup.py` run, since it is not one of setup's own keys).
 - `ui/` — PySide6 application and VTuber viewer integration.
 - `llm/` — llm related connections like llama.cpp, web search tool.
 - `speech/` — faster-whisper STT and Kokoro TTS.
-- `avatar/` — Historia character definition files.
+- `avatar/` — character definition files. `avatar/<name>/` is the personality,
+  `avatar/system/` holds the session notes (the tool list, the game note) that
+  are equipment rather than identity, and `avatar/prompt_old/` keeps the retired
+  blocks for rollback. The two UIs only offer folders that `LlamaCppClient.is_character_dir`
+  accepts, so the note folders never appear as characters.
 - `memory/` — LanceDB long-term memory (one database folder per category inside `memory/memory_databases/`), created automatically at runtime.
 - `assets/` — models, animations, and other graphical assets.
 - `vision/` — screenshot vision pipeline (images ‣ multimodal LLM messages).
-- `tools/` — helper scripts.
+- `tools/` — helper scripts, including `prompt_report.py`, which prints the
+  assembled system prompt per mode (`python3 -m tools.prompt_report`, add
+  `--tokens` for the real cost from the running server).
 - `gaming/` — games Historia can play with the user (`minecraft/` drives a
   mindcraft-ce body; see `gaming/minecraft/README.md`).
 - `config/` — app options, loaded at runtime.
@@ -62,7 +68,17 @@ UI captures, photos, anything in the image works through the same path.
 
 ## Web Search
 
-Historia can search the internet when search for the internet is needed for an information it doesn't know. It uses Bing's scraping as default, at the options you can change this to Tavily if you enter an API. Currently only Tavily is supported.
+Historia can look things up when she needs an answer she does not already
+have. Bing scraping is the default; Tavily is used when an API key is set in
+the System Options tab.
+
+Nothing in the prompt pushes her to search. The note in `avatar/system/tools.txt`
+says what the tools are and that most turns need none, and `llm/agent.py` only ever
+*stops* a turn early: a call already made in the same turn is not run again, two
+tool failures in a row end the search, and a turn has a wall-clock budget. The
+old "nudge" invented a user message telling her she was avoiding the tool, which
+she read as something the user had said, so it is gone and no fake messages are
+put into the conversation.
 
 ## Speech
 The voice button records microphone input, transcribes it with faster-whisper, and sends the transcript as a chat message. Historia replies can be spoken with Kokoro.
@@ -104,8 +120,9 @@ default anywhere else. Minecraft has no indicator on the chat page at all — it
 state lives in the Gaming tab: her words in the world, the result numbers
 and any real problem (a kick, a rejected command, mindcraft stopping) are
 this tab's business, and the chat looks the same whether or not a
-world is open. `persona_notice` and the "be brief in a game" rule are what
-keep her sentences in the world short; see
+world is open. `persona_notice` and the game note (`avatar/system/game.txt`) are what
+keep her sentences in the world short, and a longer reply is split into
+more bubbles instead of losing its tail; see
 `gaming/minecraft/README.md` for both prompt blocks and what each one costs
 per request.
 

@@ -7,6 +7,7 @@ memory/memory_databases/
 /tools/__pycache__
 /vision/__pycache__
 __pycache__
+.venv/
 .vscode
 
 # Minecraft (mindcraft-ce bridge): generated settings/profile for mindcraft,

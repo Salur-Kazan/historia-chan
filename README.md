@@ -37,7 +37,8 @@ another `setup.py` run, since it is not one of setup's own keys).
 - `vision/` — screenshot vision pipeline (images ‣ multimodal LLM messages).
 - `tools/` — helper scripts, including `prompt_report.py`, which prints the
   assembled system prompt per mode (`python3 -m tools.prompt_report`, add
-  `--tokens` for the real cost from the running server).
+  `--tokens` for the real cost from the running server), and
+  `memory_workbench.py`, which opens the LanceDB Memory Workbench standalone.
 - `gaming/` — games Historia can play with the user (`minecraft/` drives a
   mindcraft-ce body; see `gaming/minecraft/README.md`).
 - `config/` — app options, loaded at runtime.
@@ -82,6 +83,16 @@ put into the conversation.
 
 ## Speech
 The voice button records microphone input, transcribes it with faster-whisper, and sends the transcript as a chat message. Historia replies can be spoken with Kokoro.
+
+## Memory Workbench
+You can browse, edit, recategorize, search/debug recall, deduplicate, and export/import Historia's LanceDB memories (`memory/memory_databases/`) completely on CPU without running an LLM:
+
+- **Inside Historia-chan:** Open **Options → Memory Options**.
+- **Standalone (without launching Historia-chan):**
+  ```
+  python3.12 memory_workbench.py
+  ```
+  or `python3.12 -m tools.memory_workbench` (pass `--db /path/to/memory_databases` to inspect a backup folder).
 
 ## 3D avatar
 The Model tab runs the local viewer and displays the Historia VRM model with the configured animations, expressions, background, and HUD overlay.

@@ -63,6 +63,7 @@ from llm.safe_web_tool import SEARCH_PROVIDERS, get_available_search_providers
 from memory.store import MemoryStore
 from memory.extractor import MemoryExtractor
 from memory.worker import MemoryWorker
+from ui.memory_workbench import MemoryWorkbenchWidget
 from speech.stt import SpeechRecognitionWorker
 from speech.tts import KokoroTTS
 from vision.vision import (
@@ -1306,9 +1307,21 @@ class ChatWindow(QMainWindow):
             self.on_vrm_model_changed
         )
         
+        self.memory_options_tab = MemoryWorkbenchWidget(
+            store=self.memory_store,
+            standalone=False,
+            memory_enabled=bool(
+                self.system_options.get("memory_enabled", True)
+            ),
+            system_options_path=self.system_options_file,
+            on_memory_enabled_changed=self._on_memory_options_enabled_changed,
+        )
+
         self.options_tabs.addTab(self.system_options_tab, "System Options")
         self.options_tabs.addTab(self.vision_options_tab, "Vision Options")
         self.options_tabs.addTab(self.character_customization_tab, "Character Customization")
+        self.options_tabs.addTab(self.memory_options_tab, "Memory Options")
+        self.options_tabs.currentChanged.connect(self._on_options_tab_changed)
         
         options_layout.addWidget(self.options_tabs)
         self.pages.addWidget(self.options_page)
@@ -1680,6 +1693,72 @@ class ChatWindow(QMainWindow):
                 border: 1px solid #2a2f3a;
                 border-radius: 10px;
                 padding: 8px;
+            }
+
+            /* OPTIONS & GAMING SUB-TABS (explicitly styled so Windows
+               windowsvista does not paint white tab bars/borders) */
+            QTabWidget::pane {
+                background: #12141b;
+                border: 1px solid #2b303b;
+                border-radius: 10px;
+                top: -1px;
+            }
+            QTabBar::tab {
+                background: #17191f;
+                color: #858b99;
+                border: 1px solid #2b303b;
+                border-bottom: none;
+                border-top-left-radius: 8px;
+                border-top-right-radius: 8px;
+                padding: 8px 16px;
+                margin-right: 4px;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QTabBar::tab:selected {
+                background: #1f232d;
+                color: #b8fff5;
+                border-color: #3e4554;
+            }
+            QTabBar::tab:hover:!selected {
+                color: #ffffff;
+                background: #1c1f28;
+            }
+
+            /* OPTIONS INPUTS & CHECKBOXES */
+            QLineEdit, QSpinBox {
+                background: #17191f;
+                color: #eeeeee;
+                border: 1px solid #30343d;
+                border-radius: 8px;
+                padding: 6px 10px;
+                font-size: 13px;
+            }
+            QLineEdit:focus, QSpinBox:focus {
+                border: 1px solid #b8fff5;
+            }
+            QLineEdit:disabled, QSpinBox:disabled {
+                color: #777d88;
+                background: #15171c;
+            }
+            QCheckBox {
+                background: transparent;
+                color: #eeeeee;
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border-radius: 4px;
+                border: 1px solid #3e4554;
+                background: #17191f;
+            }
+            QCheckBox::indicator:hover {
+                border-color: #b8fff5;
+            }
+            QCheckBox::indicator:checked {
+                background: #7ce6d7;
+                border: 1px solid #b8fff5;
             }
 
             /* OPTIONS PAGE COMBO BOX */
@@ -2806,10 +2885,31 @@ class ChatWindow(QMainWindow):
     ) -> None:
         """The Memory toggle next to Reset Chat: ticked = store new
         memories after every turn; unticked = read-only mode."""
-        self.system_options["memory_enabled"] = (
-            state == Qt.CheckState.Checked.value
-        )
+        enabled = state == Qt.CheckState.Checked.value
+        self.system_options["memory_enabled"] = enabled
         self.save_system_options()
+        if getattr(self, "memory_options_tab", None) is not None:
+            self.memory_options_tab.set_memory_enabled_state(enabled)
+
+    def _on_memory_options_enabled_changed(
+        self,
+        enabled: bool,
+    ) -> None:
+        """Keep the top-bar Memory toggle and system_options.json in sync
+        when toggled from Options -> Memory Options."""
+        self.system_options["memory_enabled"] = bool(enabled)
+        self.save_system_options()
+        if getattr(self, "memory_toggle", None) is not None:
+            was_blocked = self.memory_toggle.blockSignals(True)
+            self.memory_toggle.setChecked(bool(enabled))
+            self.memory_toggle.blockSignals(was_blocked)
+
+    def _on_options_tab_changed(self, index: int) -> None:
+        if (
+            getattr(self, "memory_options_tab", None) is not None
+            and self.options_tabs.widget(index) is self.memory_options_tab
+        ):
+            self.memory_options_tab.refresh_memories(silent=True)
 
     @staticmethod
     def _message_text(
@@ -2926,6 +3026,8 @@ class ChatWindow(QMainWindow):
         summary: dict,
     ) -> None:
         self._memory_worker = None
+        if getattr(self, "memory_options_tab", None) is not None:
+            self.memory_options_tab.refresh_memories(silent=True)
         pending = self._memory_pending_turn
         self._memory_pending_turn = None
         if pending is not None:

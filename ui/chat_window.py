@@ -16,6 +16,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QEvent,
+    QObject,
     QPoint,
     QPropertyAnimation,
     QEasingCurve,
@@ -62,9 +63,29 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from llm.client import LlamaCppClient
 from llm.agent import WebAgent
 from llm.safe_web_tool import SEARCH_PROVIDERS, get_available_search_providers
+from llm.server_manager import (
+    DEFAULT_CTX_SIZE,
+    DEFAULT_EXTERNAL_BASE_URL,
+    DEFAULT_HOST,
+    DEFAULT_IDLE_TIMEOUT_MINUTES,
+    DEFAULT_MODEL_NAME,
+    DEFAULT_PORT,
+    LlamaServerManager,
+    LlamaServerSettings,
+    LlamaServerStatus,
+    MODE_EXTERNAL,
+    POLICY_ALWAYS_OPEN,
+    POLICY_IDLE,
+    STATE_ERROR,
+    STATE_RUNNING,
+    STATE_STARTING,
+    STATE_STOPPED,
+    STATE_STOPPING,
+)
 from memory.store import MemoryStore
 from memory.extractor import MemoryExtractor
 from memory.worker import MemoryWorker
+from ui.llama_options_tab import LlamaOptionsTab
 from ui.memory_workbench import MemoryWorkbenchWidget
 from ui.mini_panel import MiniPanelController, create_historia_tray_icon
 from speech.stt import PushToTalkWorker, SpeechRecognitionWorker
@@ -97,6 +118,17 @@ from gaming.minecraft.qt_bridge import MinecraftSession
 class ChatMessage:
     role: str
     content: str
+
+
+# ============================================================
+# LLAMA SERVER QT BRIDGE
+# ============================================================
+
+class _LlamaServerQtBridge(QObject):
+    """Marshals background LlamaServerManager callbacks onto Qt's GUI thread."""
+
+    status_changed = Signal(object)
+    log_line = Signal(str)
 
 
 # ============================================================
@@ -241,8 +273,6 @@ class ChatWindow(QMainWindow):
             port=8000,
         )
 
-        self.agent = WebAgent()  
-
         self.config_dir = Path(__file__).resolve().parent.parent / "config"
         self.config_dir.mkdir(exist_ok=True)
 
@@ -278,6 +308,21 @@ class ChatWindow(QMainWindow):
             "voice_input_mode": "ptt",
             "mini_ptt_hotkey_enabled": True,
             "mini_ptt_hotkey": "f9",
+            # llama.cpp local server / connection options (llama.cpp sub-tab)
+            "llm_mode": MODE_EXTERNAL,
+            "llm_base_url": DEFAULT_EXTERNAL_BASE_URL,
+            "llm_model": DEFAULT_MODEL_NAME,
+            "llm_server_path": "",
+            "llm_model_path": "",
+            "llm_mmproj_path": "",
+            "llm_server_host": DEFAULT_HOST,
+            "llm_server_port": DEFAULT_PORT,
+            "llm_ctx_size": DEFAULT_CTX_SIZE,
+            "llm_gpu_layers": -1,
+            "llm_extra_args": "",
+            "llm_unload_policy": POLICY_IDLE,
+            "llm_idle_timeout_minutes": DEFAULT_IDLE_TIMEOUT_MINUTES,
+            "llm_prewarm_enabled": True,
         }
         self.character_customization = {}
 
@@ -288,6 +333,23 @@ class ChatWindow(QMainWindow):
                     self.system_options.update(json.load(f))
             except Exception as e:
                 print(f"Error loading system options: {e}")
+
+        # Managed local llama.cpp lifecycle controller (shared by chat,
+        # vision, web agent, and long-term memory extractor).
+        self.llama_server = LlamaServerManager(
+            LlamaServerSettings.from_options(self.system_options)
+        )
+        self._llama_bridge = _LlamaServerQtBridge(self)
+        self._llama_bridge.status_changed.connect(self._on_llama_status_changed)
+        self._llama_bridge.log_line.connect(self._on_llama_log_line)
+        self.llama_server.add_state_listener(self._llama_bridge.status_changed.emit)
+        self.llama_server.add_log_listener(self._llama_bridge.log_line.emit)
+
+        self._llama_status_timer = QTimer(self)
+        self._llama_status_timer.setInterval(1000)
+        self._llama_status_timer.timeout.connect(self._on_llama_countdown_tick)
+
+        self.agent = WebAgent(server_manager=self.llama_server)
 
         # Migrate legacy Google-search options (removed when the search
         # backend moved to pluggable providers, e.g. Tavily).  The old
@@ -376,7 +438,10 @@ class ChatWindow(QMainWindow):
         # --- Long-term memory (LanceDB, one database per category
         # inside memory/memory_databases/) ---
         self.memory_store = MemoryStore()
-        self.memory_extractor = MemoryExtractor(self.memory_store)
+        self.memory_extractor = MemoryExtractor(
+            self.memory_store,
+            server_manager=self.llama_server,
+        )
         self._memory_worker: MemoryWorker | None = None
         self._memory_pending_turn: tuple[str, str] | None = None
 
@@ -450,6 +515,9 @@ class ChatWindow(QMainWindow):
         self.input_box.installEventFilter(
             self
         )
+        self.input_box.textChanged.connect(
+            self._on_main_input_text_changed
+        )
 
         self.send_button = QPushButton(
             "Send"
@@ -493,6 +561,25 @@ class ChatWindow(QMainWindow):
         self.reset_button.clicked.connect(
             self.reset_chat
         )
+
+        # Managed local llama.cpp quick-unload button in the top bar
+        # (hidden while running in External server mode).
+        self.unload_llm_button = QPushButton(
+            "Unload LLM"
+        )
+        self.unload_llm_button.setObjectName(
+            "unloadLlmButton"
+        )
+        self.unload_llm_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.unload_llm_button.setToolTip(
+            "Stop the managed local llama-server immediately to free VRAM/RAM."
+        )
+        self.unload_llm_button.clicked.connect(
+            self.unload_llm_now
+        )
+        self.unload_llm_button.hide()
 
         # Long-term memory toggle (next to Reset Chat). Ticked =
         # Historia stores new memories after every completed turn;
@@ -925,6 +1012,9 @@ class ChatWindow(QMainWindow):
 
         self.hud_input.installEventFilter(
             self
+        )
+        self.hud_input.textChanged.connect(
+            self._on_hud_input_text_changed
         )
 
         hud_input_row.addWidget(
@@ -1480,7 +1570,21 @@ class ChatWindow(QMainWindow):
         mini_opts_layout.addWidget(self.mini_ptt_hotkey_edit)
         mini_opts_layout.addStretch()
 
+        # ============================
+        # SUB-TAB: LLAMA.CPP
+        # Local managed llama-server launcher, model/--mmproj paths,
+        # idle-unload / always-open policy, pre-warming, and live logs.
+        # ============================
+        self.llama_options_tab = LlamaOptionsTab(self.system_options)
+        self.llama_options_tab.options_changed.connect(
+            self.on_llama_options_changed
+        )
+        self.llama_options_tab.start_requested.connect(self.start_llm_now)
+        self.llama_options_tab.unload_requested.connect(self.unload_llm_now)
+        self.llama_options_tab.restart_requested.connect(self.restart_llm_now)
+
         self.options_tabs.addTab(self.system_options_tab, "System Options")
+        self.options_tabs.addTab(self.llama_options_tab, "llama.cpp")
         self.options_tabs.addTab(self.vision_options_tab, "Vision Options")
         self.options_tabs.addTab(self.mini_panel_options_tab, "Mini Panel Options")
         self.options_tabs.addTab(self.character_customization_tab, "Character Customization")
@@ -1766,6 +1870,10 @@ class ChatWindow(QMainWindow):
 
         top_bar.addWidget(
             self.memory_toggle
+        )
+
+        top_bar.addWidget(
+            self.unload_llm_button
         )
 
         top_bar.addWidget(
@@ -2098,6 +2206,42 @@ class ChatWindow(QMainWindow):
                 color: #858b99;
                 font-size: 11px;
             }
+
+            /* TOP-BAR UNLOAD LLM BUTTON */
+            QPushButton#unloadLlmButton {
+                background: #1b1e26;
+                color: #cfd5e0;
+                border: 1px solid #383d49;
+                border-radius: 9px;
+                padding: 7px 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton#unloadLlmButton[llmState="running"] {
+                background: #2c1f25;
+                color: #ffd6dc;
+                border: 1px solid #6b3b44;
+            }
+            QPushButton#unloadLlmButton[llmState="running"]:hover {
+                background: #46262f;
+                border-color: #ff8d9e;
+                color: #ffffff;
+            }
+            QPushButton#unloadLlmButton[llmState="starting"] {
+                background: #2f2a1c;
+                color: #ffd580;
+                border: 1px solid #756235;
+            }
+            QPushButton#unloadLlmButton[llmState="error"] {
+                background: #331c20;
+                color: #ff9a9a;
+                border: 1px solid #8a3c48;
+            }
+            QPushButton#unloadLlmButton:disabled {
+                color: #777d88;
+                background: #17191e;
+                border-color: #2b303a;
+            }
             """
         )
 
@@ -2136,6 +2280,10 @@ class ChatWindow(QMainWindow):
         # Mini panel, right-edge sliding dock, system tray, and global hotkeys.
         self.mini_panel = MiniPanelController(self)
         self.mini_panel.apply_options(self.system_options)
+
+        # Sync client/memory URLs, top-bar/mini-panel Unload buttons, and
+        # optionally auto-start managed llama-server if policy is Always Open.
+        self.apply_llama_server_options(initial=True)
 
         # In-app shortcut to hide into tray / Mini Mode.
         self._mini_mode_shortcut = QShortcut(
@@ -2801,10 +2949,12 @@ class ChatWindow(QMainWindow):
     def quit_application(self) -> None:
         """Completely shut down Historia (called from tray/edge Close)."""
         self._force_quit = True
-        self.close()
-        app = QApplication.instance()
-        if app is not None:
-            app.quit()
+        try:
+            self.close()
+        finally:
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
 
     def send_from_mini(self, text: str) -> None:
         """Send a message (and any staged image) from the mini floating bar."""
@@ -3476,6 +3626,7 @@ class ChatWindow(QMainWindow):
             return
 
         self._ptt_source = source
+        self.prewarm_llm("push-to-talk")
         self.voice_input_backup = self.input_box.toPlainText()
         self.voice_placeholder_backup = self.input_box.placeholderText()
 
@@ -4078,9 +4229,18 @@ class ChatWindow(QMainWindow):
         # decides later whether her reply is mirrored into the world too.
         self._game_said_this_turn = False
 
+        mini_reply_status = "Thinking..."
+        if self.llama_server.is_managed:
+            status = self.llama_server.status_snapshot()
+            if status.state in (STATE_STOPPED, STATE_STARTING, STATE_ERROR):
+                mini_reply_status = "Loading LLM..."
+                self.append_system_message(
+                    "Loading local LLM into VRAM..."
+                )
+
         if getattr(self, "mini_panel", None) is not None:
             self.mini_panel.sync_busy_state(True)
-            self.mini_panel.on_reply_started()
+            self.mini_panel.on_reply_started(status=mini_reply_status)
 
         self.worker = ChatWorker(
             self.agent,
@@ -4388,6 +4548,7 @@ class ChatWindow(QMainWindow):
         the previously staged image.
         """
         self._staged_image = image
+        self.prewarm_llm("screenshot")
         self._staged_source = str(source)
         self._update_image_preview()
 
@@ -4668,14 +4829,19 @@ class ChatWindow(QMainWindow):
         # owns the process group, so no node process survives a closed
         # window.
         if getattr(self, "minecraft", None) is not None:
-            self.minecraft.bridge.stop()
+            try:
+                self.minecraft.bridge.stop()
+            except Exception as exc:
+                print(f"Error stopping Minecraft bridge: {exc}")
 
         if (
             getattr(self, "screenshot_bridge", None)
             is not None
         ):
-
-            self.screenshot_bridge.stop()
+            try:
+                self.screenshot_bridge.stop()
+            except Exception as exc:
+                print(f"Error stopping screenshot watcher: {exc}")
 
         self.tts.stop()
         self.stop_viewer_speech()
@@ -4724,7 +4890,171 @@ class ChatWindow(QMainWindow):
                 2000
             )
 
+        if getattr(self, "_llama_status_timer", None) is not None:
+            self._llama_status_timer.stop()
+
+        if getattr(self, "llama_server", None) is not None:
+            self.llama_server.shutdown()
+
         event.accept()
+
+    # ========================================================
+    # LLAMA.CPP LOCAL SERVER LIFECYCLE
+    # ========================================================
+
+    def apply_llama_server_options(self, *, initial: bool = False) -> None:
+        """Apply ``llm_*`` options to the managed server, LLM client, and memory extractor."""
+        settings = LlamaServerSettings.from_options(self.system_options)
+        self.client.config.base_url = settings.active_base_url
+        self.client.config.model = settings.model_name
+        if getattr(self, "memory_extractor", None) is not None:
+            self.memory_extractor.sync_main_llm_config(
+                settings.active_base_url,
+                settings.model_name,
+            )
+
+        self.llama_server.apply_settings(
+            settings,
+            auto_start_if_always_open=(
+                initial or settings.unload_policy == POLICY_ALWAYS_OPEN
+            ),
+        )
+        self._on_llama_status_changed(self.llama_server.status_snapshot())
+
+    def on_llama_options_changed(self, updated: dict) -> None:
+        self.system_options.update(updated)
+        self.save_system_options()
+        self.apply_llama_server_options(initial=False)
+
+    def prewarm_llm(self, reason: str = "") -> None:
+        """Trigger non-blocking background warm-up if managed + pre-warm enabled."""
+        if getattr(self, "llama_server", None) is None:
+            return
+        self.llama_server.prewarm(reason)
+
+    def _on_main_input_text_changed(self) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            return
+        if self.input_box.toPlainText().strip():
+            self.prewarm_llm("typing")
+
+    def _on_hud_input_text_changed(self) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            return
+        if self.hud_input.toPlainText().strip():
+            self.prewarm_llm("typing")
+
+    def start_llm_now(self) -> None:
+        if getattr(self, "llama_server", None) is None:
+            return
+        self.llama_server.start_async()
+
+    def unload_llm_now(self) -> None:
+        if getattr(self, "llama_server", None) is None:
+            return
+        status = self.llama_server.status_snapshot()
+        if not status.is_managed:
+            return
+        if status.state == STATE_STOPPED:
+            return
+        if status.state == STATE_RUNNING and status.active_leases > 0:
+            msg = "Wait for the current reply/memory task to finish before unloading the LLM."
+            self.append_system_message(msg)
+            if getattr(self, "mini_panel", None) is not None:
+                self.mini_panel.on_system_notice("LLM is busy — wait for reply to finish.")
+            return
+
+        force_stop = status.state == STATE_STARTING
+        threading.Thread(
+            target=self.llama_server.unload_now,
+            kwargs={"force": force_stop},
+            daemon=True,
+            name="llama-server-unload",
+        ).start()
+
+    def restart_llm_now(self) -> None:
+        if getattr(self, "llama_server", None) is None:
+            return
+        self.llama_server.restart_async()
+
+    def _on_llama_status_changed(self, status: LlamaServerStatus) -> None:
+        if getattr(self, "llama_options_tab", None) is not None:
+            self.llama_options_tab.update_status(status)
+
+        if getattr(self, "unload_llm_button", None) is not None:
+            self.unload_llm_button.setVisible(status.is_managed)
+            if status.is_managed:
+                if status.state == STATE_RUNNING:
+                    self.unload_llm_button.setText("Unload LLM")
+                    self.unload_llm_button.setEnabled(True)
+                    if (
+                        status.policy == POLICY_IDLE
+                        and status.idle_remaining_seconds is not None
+                    ):
+                        total = max(0, int(round(status.idle_remaining_seconds)))
+                        mins, secs = divmod(total, 60)
+                        countdown = f"{mins}m {secs:02d}s" if mins else f"{secs}s"
+                        self.unload_llm_button.setToolTip(
+                            f"LLM is loaded in VRAM (auto-unload in {countdown}). Click to unload now."
+                        )
+                    elif status.policy == POLICY_ALWAYS_OPEN:
+                        self.unload_llm_button.setToolTip(
+                            "LLM is loaded (Always Open). Click to unload from VRAM now."
+                        )
+                    else:
+                        self.unload_llm_button.setToolTip(
+                            "LLM is loaded in VRAM. Click to unload now."
+                        )
+                elif status.state == STATE_STARTING:
+                    self.unload_llm_button.setText("Loading LLM...")
+                    self.unload_llm_button.setEnabled(True)
+                    self.unload_llm_button.setToolTip(
+                        "llama-server is loading the model into VRAM. Click to cancel."
+                    )
+                elif status.state == STATE_STOPPING:
+                    self.unload_llm_button.setText("Unloading...")
+                    self.unload_llm_button.setEnabled(False)
+                    self.unload_llm_button.setToolTip("Stopping llama-server...")
+                elif status.state == STATE_ERROR:
+                    self.unload_llm_button.setText("LLM Error")
+                    self.unload_llm_button.setEnabled(False)
+                    self.unload_llm_button.setToolTip(status.detail)
+                else:
+                    self.unload_llm_button.setText("LLM Sleeping")
+                    self.unload_llm_button.setEnabled(False)
+                    self.unload_llm_button.setToolTip(
+                        "LLM is unloaded (VRAM free). It opens automatically when you chat."
+                    )
+
+                self.unload_llm_button.setProperty("llmState", status.state)
+                self.unload_llm_button.style().unpolish(self.unload_llm_button)
+                self.unload_llm_button.style().polish(self.unload_llm_button)
+
+        if getattr(self, "mini_panel", None) is not None and hasattr(
+            self.mini_panel, "sync_llm_status"
+        ):
+            self.mini_panel.sync_llm_status(status)
+
+        # Tick countdown once per second only while an idle timer is actively counting down.
+        needs_tick = (
+            status.is_managed
+            and status.state == STATE_RUNNING
+            and status.idle_remaining_seconds is not None
+        )
+        if getattr(self, "_llama_status_timer", None) is not None:
+            if needs_tick and not self._llama_status_timer.isActive():
+                self._llama_status_timer.start()
+            elif not needs_tick and self._llama_status_timer.isActive():
+                self._llama_status_timer.stop()
+
+    def _on_llama_countdown_tick(self) -> None:
+        if getattr(self, "llama_server", None) is None:
+            return
+        self._on_llama_status_changed(self.llama_server.status_snapshot())
+
+    def _on_llama_log_line(self, line: str) -> None:
+        if getattr(self, "llama_options_tab", None) is not None:
+            self.llama_options_tab.append_log(line)
 
     # ========================================================
     # OPTIONS & CONFIGURATION

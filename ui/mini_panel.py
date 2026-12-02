@@ -64,6 +64,16 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
+from llm.server_manager import (
+    LlamaServerStatus,
+    POLICY_ALWAYS_OPEN,
+    POLICY_IDLE,
+    STATE_ERROR,
+    STATE_RUNNING,
+    STATE_STARTING,
+    STATE_STOPPED,
+    STATE_STOPPING,
+)
 from tools.global_hotkey import GlobalHotkeyBridge, GlobalPushToTalkBridge
 
 logger = logging.getLogger(__name__)
@@ -302,12 +312,14 @@ class EdgeDockWidget(QWidget):
     open_main_requested = Signal()
     write_requested = Signal()
     speak_requested = Signal()
+    unload_llm_requested = Signal()
     quit_requested = Signal()
 
     HANDLE_WIDTH = 34
     HANDLE_HEIGHT = 64
     DRAWER_WIDTH = 152
     DOCK_HEIGHT = 186
+    DOCK_HEIGHT_WITH_UNLOAD = 224
     TOTAL_WIDTH = HANDLE_WIDTH + DRAWER_WIDTH
 
     # Compatibility aliases for geometry checks/tests.
@@ -326,13 +338,14 @@ class EdgeDockWidget(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setFixedSize(self.TOTAL_WIDTH, self.DOCK_HEIGHT)
+        self._dock_height = self.DOCK_HEIGHT
+        self.setFixedSize(self.TOTAL_WIDTH, self._dock_height)
 
         self._expanded = False
         self._pinned_open = False
         self._hover_expand_enabled = True
         self._anchor_center_y: int | None = None
-        self._handle_top = (self.DOCK_HEIGHT - self.HANDLE_HEIGHT) // 2
+        self._handle_top = (self._dock_height - self.HANDLE_HEIGHT) // 2
 
         # Inner container that slides purely left <-> right inside this window.
         self.slide_container = QWidget(self)
@@ -340,7 +353,7 @@ class EdgeDockWidget(QWidget):
         self.slide_container.setAttribute(
             Qt.WidgetAttribute.WA_TranslucentBackground, True
         )
-        self.slide_container.setFixedSize(self.TOTAL_WIDTH, self.DOCK_HEIGHT)
+        self.slide_container.setFixedSize(self.TOTAL_WIDTH, self._dock_height)
 
         self.handle = _EdgeHandleWidget(self.slide_container)
         self.handle.setGeometry(
@@ -356,7 +369,7 @@ class EdgeDockWidget(QWidget):
         self.drawer.setObjectName("edgeDockDrawer")
         self.drawer.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.drawer.setGeometry(
-            self.HANDLE_WIDTH, 0, self.DRAWER_WIDTH, self.DOCK_HEIGHT
+            self.HANDLE_WIDTH, 0, self.DRAWER_WIDTH, self._dock_height
         )
 
         drawer_layout = QVBoxLayout(self.drawer)
@@ -375,11 +388,22 @@ class EdgeDockWidget(QWidget):
         self.speak_btn.setObjectName("edgeActionBtn")
         self.speak_btn.clicked.connect(self._emit_speak)
 
+        self.unload_btn = QPushButton("Unload LLM")
+        self.unload_btn.setObjectName("edgeUnloadBtn")
+        self.unload_btn.clicked.connect(self._emit_unload_llm)
+        self.unload_btn.hide()
+
         self.quit_btn = QPushButton("Close Historia")
         self.quit_btn.setObjectName("edgeQuitBtn")
         self.quit_btn.clicked.connect(self._emit_quit)
 
-        for btn in (self.open_btn, self.write_btn, self.speak_btn, self.quit_btn):
+        for btn in (
+            self.open_btn,
+            self.write_btn,
+            self.speak_btn,
+            self.unload_btn,
+            self.quit_btn,
+        ):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             drawer_layout.addWidget(btn)
 
@@ -430,6 +454,26 @@ class EdgeDockWidget(QWidget):
             QPushButton#edgeActionBtn:pressed {
                 background: rgba(58, 66, 82, 255);
             }
+            QPushButton#edgeUnloadBtn {
+                background: rgba(44, 29, 36, 238);
+                color: #ffd6dc;
+                border: 1px solid rgba(255, 145, 165, 85);
+                border-radius: 8px;
+                padding: 7px 10px;
+                font-size: 12px;
+                font-weight: 600;
+                text-align: left;
+            }
+            QPushButton#edgeUnloadBtn:hover:enabled {
+                background: rgba(74, 38, 48, 248);
+                border-color: #ff9eb0;
+                color: #ffffff;
+            }
+            QPushButton#edgeUnloadBtn:disabled {
+                background: rgba(24, 27, 34, 225);
+                color: #777f8d;
+                border-color: rgba(255, 255, 255, 24);
+            }
             QPushButton#edgeQuitBtn {
                 background: rgba(48, 24, 28, 238);
                 color: #ffcccc;
@@ -462,15 +506,55 @@ class EdgeDockWidget(QWidget):
     def _screen_rect(self) -> QRect:
         return _primary_available_geometry()
 
+    def _sync_dock_height(self, with_unload: bool) -> None:
+        target = (
+            self.DOCK_HEIGHT_WITH_UNLOAD if with_unload else self.DOCK_HEIGHT
+        )
+        if target == self._dock_height:
+            return
+        self._dock_height = target
+        self._handle_top = (self._dock_height - self.HANDLE_HEIGHT) // 2
+        self.setFixedSize(self.TOTAL_WIDTH, self._dock_height)
+        self.slide_container.setFixedSize(self.TOTAL_WIDTH, self._dock_height)
+        self.handle.setGeometry(
+            0, self._handle_top, self.HANDLE_WIDTH, self.HANDLE_HEIGHT
+        )
+        self.drawer.setGeometry(
+            self.HANDLE_WIDTH, 0, self.DRAWER_WIDTH, self._dock_height
+        )
+        self._dock_immediately(self._expanded)
+
+    def sync_llm_status(self, status: LlamaServerStatus) -> None:
+        self.unload_btn.setVisible(status.is_managed)
+        self._sync_dock_height(status.is_managed)
+        if not status.is_managed:
+            return
+
+        if status.state == STATE_RUNNING:
+            self.unload_btn.setText("Unload LLM")
+            self.unload_btn.setEnabled(True)
+            self.unload_btn.setToolTip("Stop local llama-server to free VRAM now.")
+        elif status.state == STATE_STARTING:
+            self.unload_btn.setText("Loading LLM...")
+            self.unload_btn.setEnabled(True)
+            self.unload_btn.setToolTip("Model is loading into VRAM. Click to cancel.")
+        elif status.state == STATE_STOPPING:
+            self.unload_btn.setText("Unloading...")
+            self.unload_btn.setEnabled(False)
+        else:
+            self.unload_btn.setText("LLM Sleeping")
+            self.unload_btn.setEnabled(False)
+            self.unload_btn.setToolTip("LLM is unloaded (VRAM free).")
+
     def _window_pos(self) -> QPoint:
         screen = self._screen_rect()
         if self._anchor_center_y is None:
             self._anchor_center_y = screen.center().y()
 
-        top = self._anchor_center_y - self.DOCK_HEIGHT // 2
+        top = self._anchor_center_y - self._dock_height // 2
         top = max(
             screen.top() + 8,
-            min(top, screen.bottom() - self.DOCK_HEIGHT - 8),
+            min(top, screen.bottom() - self._dock_height - 8),
         )
         left = screen.right() - self.TOTAL_WIDTH + 1
         return QPoint(left, top)
@@ -485,7 +569,7 @@ class EdgeDockWidget(QWidget):
 
         if self.drawer.isVisible():
             drawer_rect = QRect(
-                sx + self.HANDLE_WIDTH, 0, self.DRAWER_WIDTH, self.DOCK_HEIGHT
+                sx + self.HANDLE_WIDTH, 0, self.DRAWER_WIDTH, self._dock_height
             )
             visible_drawer = drawer_rect.intersected(self.rect())
             if not visible_drawer.isEmpty():
@@ -513,7 +597,7 @@ class EdgeDockWidget(QWidget):
         """Reference point just to the left of the handle for initial popup placement."""
         pos = self._window_pos()
         handle_left_x = pos.x() + self.DRAWER_WIDTH
-        center_y = pos.y() + self.DOCK_HEIGHT // 2
+        center_y = pos.y() + self._dock_height // 2
         return QPoint(handle_left_x - 16, center_y)
 
     # --- expand / collapse (pure X slide) -------------------
@@ -623,6 +707,10 @@ class EdgeDockWidget(QWidget):
         self.collapse(immediate=True)
         self.speak_requested.emit()
 
+    def _emit_unload_llm(self) -> None:
+        self.collapse(immediate=True)
+        self.unload_llm_requested.emit()
+
     def _emit_quit(self) -> None:
         self.collapse(immediate=True)
         self.quit_requested.emit()
@@ -642,10 +730,12 @@ class MiniFloatingWidget(QWidget):
     ptt_pressed = Signal()
     ptt_released = Signal()
     model_toggled = Signal(bool)
+    unload_llm_requested = Signal()
+    typing_started = Signal()
     closed_to_dock = Signal()
 
-    WRITE_BAR_WIDTH = 440
-    SPEAK_BAR_WIDTH = 360
+    WRITE_BAR_WIDTH = 472
+    SPEAK_BAR_WIDTH = 392
     MODEL_WIDTH = 300
     MODEL_HEIGHT = 330
 
@@ -808,6 +898,7 @@ class MiniFloatingWidget(QWidget):
         self.text_input.setPlaceholderText("Write to Historia... (Ctrl+V for image)")
         self.text_input.setFixedHeight(38)
         self.text_input.installEventFilter(self)
+        self.text_input.textChanged.connect(self._on_text_input_changed)
 
         self.send_btn = QPushButton("Send")
         self.send_btn.setObjectName("miniPrimaryBtn")
@@ -854,6 +945,15 @@ class MiniFloatingWidget(QWidget):
         self.model_btn.setToolTip("Show/hide transparent 3D Historia model")
         self.model_btn.toggled.connect(self._on_model_button_toggled)
         bar_layout.addWidget(self.model_btn)
+
+        # --- Managed LLM quick-unload button (hidden in external mode) ---
+        self.unload_btn = QPushButton("Unload")
+        self.unload_btn.setObjectName("miniUnloadBtn")
+        self.unload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.unload_btn.setToolTip("Unload local llama-server from VRAM now")
+        self.unload_btn.clicked.connect(self.unload_llm_requested.emit)
+        self.unload_btn.hide()
+        bar_layout.addWidget(self.unload_btn)
 
         # --- Close back to edge dock ---
         self.close_btn = QPushButton("\u00d7")
@@ -973,6 +1073,40 @@ class MiniFloatingWidget(QWidget):
                 background: rgba(34, 62, 66, 245);
                 border-color: #b8fff5;
                 color: #eafffc;
+            }
+            QPushButton#miniUnloadBtn {
+                background: rgba(27, 30, 38, 235);
+                color: #cfd5e0;
+                border: 1px solid rgba(255, 255, 255, 38);
+                border-radius: 9px;
+                padding: 7px 9px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton#miniUnloadBtn[llmState="running"] {
+                background: rgba(54, 29, 36, 242);
+                color: #ffd6dc;
+                border-color: rgba(255, 145, 165, 110);
+            }
+            QPushButton#miniUnloadBtn[llmState="running"]:hover {
+                background: rgba(84, 38, 48, 250);
+                border-color: #ff9eb0;
+                color: #ffffff;
+            }
+            QPushButton#miniUnloadBtn[llmState="starting"] {
+                background: rgba(54, 46, 26, 242);
+                color: #ffd580;
+                border-color: rgba(255, 213, 128, 120);
+            }
+            QPushButton#miniUnloadBtn[llmState="error"] {
+                background: rgba(62, 24, 30, 242);
+                color: #ff9a9a;
+                border-color: rgba(255, 120, 120, 120);
+            }
+            QPushButton#miniUnloadBtn:disabled {
+                background: rgba(22, 24, 30, 220);
+                color: #6f7682;
+                border-color: rgba(255, 255, 255, 22);
             }
             QPushButton#miniCloseBtn {
                 background: rgba(27, 30, 38, 235);
@@ -1238,6 +1372,59 @@ class MiniFloatingWidget(QWidget):
         self.shot_btn.setEnabled(not self._busy)
         if self._ptt_state == "idle":
             self.ptt_btn.setEnabled(not self._busy)
+
+    def _on_text_input_changed(self) -> None:
+        if self._busy:
+            return
+        if self.text_input.toPlainText().strip():
+            self.typing_started.emit()
+
+    def sync_llm_status(self, status: LlamaServerStatus) -> None:
+        was_visible = not self.unload_btn.isHidden()
+        self.unload_btn.setVisible(status.is_managed)
+        if status.is_managed:
+            if status.state == STATE_RUNNING:
+                self.unload_btn.setText("Unload")
+                self.unload_btn.setEnabled(True)
+                if (
+                    status.policy == POLICY_IDLE
+                    and status.idle_remaining_seconds is not None
+                ):
+                    total = max(0, int(round(status.idle_remaining_seconds)))
+                    mins, secs = divmod(total, 60)
+                    countdown = f"{mins}m {secs:02d}s" if mins else f"{secs}s"
+                    self.unload_btn.setToolTip(
+                        f"LLM loaded (auto-unload in {countdown}). Click to unload now."
+                    )
+                elif status.policy == POLICY_ALWAYS_OPEN:
+                    self.unload_btn.setToolTip(
+                        "LLM loaded (Always Open). Click to unload from VRAM now."
+                    )
+                else:
+                    self.unload_btn.setToolTip("LLM loaded. Click to unload now.")
+            elif status.state == STATE_STARTING:
+                self.unload_btn.setText("Load...")
+                self.unload_btn.setEnabled(True)
+                self.unload_btn.setToolTip("Loading LLM into VRAM... Click to cancel.")
+            elif status.state == STATE_STOPPING:
+                self.unload_btn.setText("...")
+                self.unload_btn.setEnabled(False)
+                self.unload_btn.setToolTip("Unloading LLM...")
+            elif status.state == STATE_ERROR:
+                self.unload_btn.setText("Err")
+                self.unload_btn.setEnabled(False)
+                self.unload_btn.setToolTip(status.detail)
+            else:
+                self.unload_btn.setText("Sleep")
+                self.unload_btn.setEnabled(False)
+                self.unload_btn.setToolTip("LLM is sleeping (VRAM free).")
+
+            self.unload_btn.setProperty("llmState", status.state)
+            self.unload_btn.style().unpolish(self.unload_btn)
+            self.unload_btn.style().polish(self.unload_btn)
+
+        if was_visible != status.is_managed and self.isVisible():
+            self._apply_compact_size(preserve_bottom=True)
             self.ptt_btn.setText("Thinking..." if self._busy else "Hold to Speak")
 
     def set_ptt_state(self, state: str, level: float = 0.0) -> None:
@@ -1390,12 +1577,15 @@ class MiniPanelController(QObject):
         self.action_write = QAction("Write to Historia", tray_menu)
         self.action_speak = QAction("Speak to Historia", tray_menu)
         self.action_toggle_edge = QAction("Show / Hide Edge Panel", tray_menu)
+        self.action_unload_llm = QAction("Unload LLM Now", tray_menu)
+        self.action_unload_llm.setVisible(False)
         self.action_quit = QAction("Quit Historia", tray_menu)
 
         self.action_open.triggered.connect(self.exit_mini_mode)
         self.action_write.triggered.connect(self.open_write_bar)
         self.action_speak.triggered.connect(self.open_speak_bar)
         self.action_toggle_edge.triggered.connect(self.toggle_edge_dock_visibility)
+        self.action_unload_llm.triggered.connect(self.main_window.unload_llm_now)
         self.action_quit.triggered.connect(self.main_window.quit_application)
 
         tray_menu.addAction(self.action_open)
@@ -1403,6 +1593,7 @@ class MiniPanelController(QObject):
         tray_menu.addAction(self.action_write)
         tray_menu.addAction(self.action_speak)
         tray_menu.addAction(self.action_toggle_edge)
+        tray_menu.addAction(self.action_unload_llm)
         tray_menu.addSeparator()
         tray_menu.addAction(self.action_quit)
         self.tray_icon.setContextMenu(tray_menu)
@@ -1411,6 +1602,7 @@ class MiniPanelController(QObject):
         self.edge_dock.open_main_requested.connect(self.exit_mini_mode)
         self.edge_dock.write_requested.connect(self.open_write_bar)
         self.edge_dock.speak_requested.connect(self.open_speak_bar)
+        self.edge_dock.unload_llm_requested.connect(self.main_window.unload_llm_now)
         self.edge_dock.quit_requested.connect(self.main_window.quit_application)
 
         self.floating = MiniFloatingWidget()
@@ -1425,6 +1617,8 @@ class MiniPanelController(QObject):
         self.floating.ptt_pressed.connect(self._on_mini_ptt_pressed)
         self.floating.ptt_released.connect(self._on_mini_ptt_released)
         self.floating.model_toggled.connect(self._on_mini_model_toggled)
+        self.floating.unload_llm_requested.connect(self.main_window.unload_llm_now)
+        self.floating.typing_started.connect(self._on_mini_typing_started)
         self.floating.closed_to_dock.connect(self._on_floating_closed)
         self.floating.set_try_paste_image_callback(self._try_stage_clipboard_image)
 
@@ -1641,15 +1835,29 @@ class MiniPanelController(QObject):
                 self.main_window.viewer_url(transparent=True)
             )
 
+    def _on_mini_typing_started(self) -> None:
+        self.main_window.prewarm_llm("mini typing")
+
+    def sync_llm_status(self, status: LlamaServerStatus) -> None:
+        self.edge_dock.sync_llm_status(status)
+        self.floating.sync_llm_status(status)
+        self.action_unload_llm.setVisible(status.is_managed)
+        if status.is_managed:
+            can_unload = status.state in (STATE_RUNNING, STATE_STARTING)
+            self.action_unload_llm.setEnabled(can_unload)
+            self.action_unload_llm.setText(
+                "Unload LLM Now" if can_unload else "LLM Sleeping (VRAM free)"
+            )
+
     def sync_busy_state(self, busy: bool) -> None:
         self.floating.set_busy(busy)
 
     def sync_staged_image(self, pixmap: QPixmap | None) -> None:
         self.floating.set_staged_image(pixmap)
 
-    def on_reply_started(self) -> None:
+    def on_reply_started(self, status: str = "Thinking...") -> None:
         if self.floating.isVisible():
-            self.floating.start_reply_stream()
+            self.floating.start_reply_stream(status=status)
 
     def on_reply_token(self, token: str) -> None:
         if self.floating.isVisible():

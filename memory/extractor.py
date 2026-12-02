@@ -19,6 +19,7 @@ Point it at a dedicated lighter model with the environment variables
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -158,9 +159,23 @@ def parse_actions(raw: str) -> list[dict]:
 class MemoryExtractor:
     """One completed turn in, store updates out."""
 
-    def __init__(self, store: MemoryStore) -> None:
+    def __init__(
+        self,
+        store: MemoryStore,
+        server_manager=None,
+    ) -> None:
         self.store = store
         self.config = _memory_llm_config()
+        self.server_manager = server_manager
+        self._has_env_url_override = bool(os.environ.get("MEMORY_LLM_BASE_URL"))
+        self._has_env_model_override = bool(os.environ.get("MEMORY_LLM_MODEL"))
+
+    def sync_main_llm_config(self, base_url: str, model: str) -> None:
+        """Follow the main chat server URL/model unless env overrides are set."""
+        if not self._has_env_url_override and base_url:
+            self.config.base_url = base_url
+        if not self._has_env_model_override and model:
+            self.config.model = model
 
     # -------------------------------------------------- LLM call
 
@@ -178,11 +193,17 @@ class MemoryExtractor:
             "max_tokens": 2048,
             "stream": False,
         }
-        response = requests.post(
-            f"{self.config.base_url}/chat/completions",
-            json=payload,
-            timeout=self.config.timeout,
+        lease_ctx = (
+            self.server_manager.lease("memory")
+            if (self.server_manager is not None and not self._has_env_url_override)
+            else contextlib.nullcontext()
         )
+        with lease_ctx:
+            response = requests.post(
+                f"{self.config.base_url}/chat/completions",
+                json=payload,
+                timeout=self.config.timeout,
+            )
         response.encoding = "utf-8"
         response.raise_for_status()
         data = response.json()

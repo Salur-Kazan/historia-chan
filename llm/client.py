@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import TYPE_CHECKING, Iterable, Iterator
 
 import requests
+
+if TYPE_CHECKING:
+    from .server_manager import LlamaServerManager
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +81,18 @@ class LlamaCppClient:
         self,
         config: LlamaCppConfig | None = None,
         character_dir: str | Path | None = None,
+        server_manager: LlamaServerManager | None = None,
     ) -> None:
         self.config = config or LlamaCppConfig()
         self.avatar_dir = Path(__file__).resolve().parent.parent / "avatar"
         self.character_dir: str | Path | None = character_dir
+        self.server_manager: LlamaServerManager | None = server_manager
+
+    def lease(self, reason: str = "chat"):
+        """Acquire the managed local llama-server for a request, if active."""
+        if self.server_manager is not None:
+            return self.server_manager.lease(reason)
+        return contextlib.nullcontext()
 
     # ========================================================
     # CHARACTER FOLDER
@@ -325,6 +337,11 @@ class LlamaCppClient:
                 logger.warning(
                     "chat request failed (%s); retrying once", exc,
                 )
+                if (
+                    self.server_manager is not None
+                    and self.server_manager.is_managed
+                ):
+                    self.server_manager.ensure_running()
                 continue
 
             response.encoding = "utf-8"
@@ -346,7 +363,8 @@ class LlamaCppClient:
             "stream": False,
         }
 
-        response = self._post(payload)
+        with self.lease("chat"):
+            response = self._post(payload)
 
         data = response.json()
         content = data["choices"][0]["message"]["content"] or ""
@@ -367,28 +385,29 @@ class LlamaCppClient:
             "stream": True,
         }
 
-        response = self._post(payload, stream=True)
+        with self.lease("chat_stream"):
+            response = self._post(payload, stream=True)
 
-        try:
-            for line in response.iter_lines(decode_unicode=True):
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[len("data:"):].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                choices = chunk.get("choices", [])
-                if not choices:
-                    continue
-                delta = choices[0].get("delta", {})
-                content = delta.get("content")
-                if content:
-                    yield content
-        finally:
-            response.close()
+            try:
+                for line in response.iter_lines(decode_unicode=True):
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[len("data:"):].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices", [])
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta", {})
+                    content = delta.get("content")
+                    if content:
+                        yield content
+            finally:
+                response.close()
 
     # ========================================================
     # TOOL-CALLING CHAT (for the web agent)
@@ -429,7 +448,8 @@ class LlamaCppClient:
         if tools:
             payload["tools"] = tools
 
-        response = self._post(payload)
+        with self.lease("chat_with_tools"):
+            response = self._post(payload)
 
         data = response.json()
         message = data["choices"][0]["message"]

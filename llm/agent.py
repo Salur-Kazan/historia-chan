@@ -282,8 +282,15 @@ class WebAgent:
     the feature is live, so an unavailable feature is never suggested.
     """
 
-    def __init__(self, config: LlamaCppConfig | None = None) -> None:
-        self.client = LlamaCppClient(config=config)
+    def __init__(
+        self,
+        config: LlamaCppConfig | None = None,
+        server_manager=None,
+    ) -> None:
+        self.client = LlamaCppClient(
+            config=config,
+            server_manager=server_manager,
+        )
         self.web = SafeWebTool()
         self.tools = get_tool_schemas()
 
@@ -557,7 +564,8 @@ class WebAgent:
 
     def ask(self, messages: list[dict[str, str]]) -> str:
         """One turn, buffered. ``messages`` is the full history."""
-        return "".join(self._turn(messages))
+        with self.client.lease("agent_turn"):
+            return "".join(self._turn(messages))
 
     def ask_stream(self, messages: list[dict[str, str]]) -> Iterator[str]:
         """One turn, streamed.
@@ -566,4 +574,5 @@ class WebAgent:
         concatenates them, and a chunk boundary in the middle of a
         sentence would only make Kokoro stutter.
         """
-        yield from self._turn(messages)
+        with self.client.lease("agent_turn"):
+            yield from self._turn(messages)

@@ -36,7 +36,7 @@ from gaming.minecraft import install
 from gaming.minecraft import options as mc_options
 from gaming.minecraft import skin as mc_skin
 from gaming.minecraft.commands import CommandCatalog
-from gaming.minecraft.state import MinecraftRuntime
+from gaming.minecraft.state import OFF, MinecraftRuntime
 
 
 logger = logging.getLogger(__name__)

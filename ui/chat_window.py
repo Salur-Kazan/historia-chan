@@ -28,7 +28,9 @@ from PySide6.QtCore import (
 
 from PySide6.QtGui import (
     QImage,
+    QKeySequence,
     QPixmap,
+    QShortcut,
     QTextCursor,
     QTextDocument,
 )
@@ -64,7 +66,8 @@ from memory.store import MemoryStore
 from memory.extractor import MemoryExtractor
 from memory.worker import MemoryWorker
 from ui.memory_workbench import MemoryWorkbenchWidget
-from speech.stt import SpeechRecognitionWorker
+from ui.mini_panel import MiniPanelController, create_historia_tray_icon
+from speech.stt import PushToTalkWorker, SpeechRecognitionWorker
 from speech.tts import KokoroTTS
 from vision.vision import (
     AUTO_SCREENSHOT_PROMPT,
@@ -226,6 +229,9 @@ class ChatWindow(QMainWindow):
         self._pcm_chunks: list[bytes] = []
         self._audio_sent_to_browser: bool = False
         self._tts_sample_rate: int = 24000
+        self._force_quit: bool = False
+        self._viewer_server_owners: set[str] = set()
+        self._main_viewer_suspended: bool = False
 
         self.viewer_directory = Path(__file__).resolve().parent.parent
 
@@ -263,6 +269,15 @@ class ChatWindow(QMainWindow):
             # memories are stored after every completed turn. Reading
             # the already-stored memories happens regardless.
             "memory_enabled": True,
+            # Mini Panel & Push-to-Talk options (Mini Panel Options sub-tab)
+            "minimize_to_tray_on_close": True,
+            "mini_panel_hotkey": "<ctrl>+<alt>+h",
+            "edge_dock_hover_expand": True,
+            "mini_show_clipboard_shot_button": False,
+            "mini_show_reply_strip": True,
+            "voice_input_mode": "ptt",
+            "mini_ptt_hotkey_enabled": True,
+            "mini_ptt_hotkey": "f9",
         }
         self.character_customization = {}
 
@@ -403,6 +418,8 @@ class ChatWindow(QMainWindow):
         self.minecraft.closed.connect(self.handle_game_closed)
 
         self.voice_worker = None
+        self.ptt_worker: PushToTalkWorker | None = None
+        self._ptt_source: str = "main"
 
         self.voice_input_backup = ""
 
@@ -459,8 +476,14 @@ class ChatWindow(QMainWindow):
             "Voice"
         )
 
+        self.voice_button.pressed.connect(
+            self._on_voice_button_pressed
+        )
+        self.voice_button.released.connect(
+            self._on_voice_button_released
+        )
         self.voice_button.clicked.connect(
-            self.toggle_voice_capture
+            self._on_voice_button_clicked
         )
 
         self.reset_button = QPushButton(
@@ -923,8 +946,14 @@ class ChatWindow(QMainWindow):
             "hudVoiceButton"
         )
 
+        self.hud_voice_button.pressed.connect(
+            self._on_voice_button_pressed
+        )
+        self.hud_voice_button.released.connect(
+            self._on_voice_button_released
+        )
         self.hud_voice_button.clicked.connect(
-            self.toggle_voice_capture
+            self._on_voice_button_clicked
         )
 
         self.hud_send_button = QPushButton(
@@ -1317,8 +1346,143 @@ class ChatWindow(QMainWindow):
             on_memory_enabled_changed=self._on_memory_options_enabled_changed,
         )
 
+        # ============================
+        # SUB-TAB: MINI PANEL OPTIONS
+        # Background tray mode, middle-right edge dock, mini bar
+        # screenshot attachment, and Push-to-Talk configuration.
+        # ============================
+        self.mini_panel_options_tab = QWidget()
+        mini_opts_layout = QVBoxLayout(self.mini_panel_options_tab)
+        mini_opts_layout.setContentsMargins(12, 12, 12, 12)
+        mini_opts_layout.setSpacing(8)
+
+        self.minimize_to_tray_checkbox = QCheckBox(
+            "Minimize to system tray and right-edge panel when closing window"
+        )
+        self.minimize_to_tray_checkbox.setChecked(
+            bool(self.system_options.get("minimize_to_tray_on_close", True))
+        )
+
+        self.edge_hover_checkbox = QCheckBox(
+            "Expand right-edge mini panel on mouse hover (click always toggles)"
+        )
+        self.edge_hover_checkbox.setChecked(
+            bool(self.system_options.get("edge_dock_hover_expand", True))
+        )
+
+        self.mini_reply_strip_checkbox = QCheckBox(
+            "Show compact reply bubble attached to the mini bar"
+        )
+        self.mini_reply_strip_checkbox.setChecked(
+            bool(self.system_options.get("mini_show_reply_strip", True))
+        )
+
+        self.mini_clipboard_btn_checkbox = QCheckBox(
+            "Show \"Attach Clipboard\" screenshot button on the mini bar"
+        )
+        self.mini_clipboard_btn_checkbox.setChecked(
+            bool(
+                self.system_options.get(
+                    "mini_show_clipboard_shot_button",
+                    False,
+                )
+            )
+        )
+        mini_clipboard_hint = QLabel(
+            "Ctrl + V always pastes clipboard images in the mini bar. "
+            "Ticking this adds a dedicated button to attach the current "
+            "clipboard image."
+        )
+        mini_clipboard_hint.setObjectName("visionOptionHint")
+        mini_clipboard_hint.setWordWrap(True)
+
+        mini_hotkey_label = QLabel(
+            "Mini mode global hotkey (pynput syntax, e.g. <ctrl>+<alt>+h; "
+            "in-app shortcut: Ctrl+Shift+H)"
+        )
+        self.mini_hotkey_edit = QLineEdit()
+        self.mini_hotkey_edit.setPlaceholderText("<ctrl>+<alt>+h")
+        self.mini_hotkey_edit.setText(
+            str(self.system_options.get("mini_panel_hotkey", "<ctrl>+<alt>+h"))
+        )
+
+        voice_mode_label = QLabel("Voice input mode (Main Window & Options)")
+        self.voice_mode_combo = QComboBox()
+        self.voice_mode_combo.addItem("Push-to-Talk (Hold)", "ptt")
+        self.voice_mode_combo.addItem("Auto Voice Detection (VAD)", "vad")
+        saved_voice_mode = str(
+            self.system_options.get("voice_input_mode", "ptt")
+        ).strip().lower()
+        voice_mode_idx = self.voice_mode_combo.findData(saved_voice_mode)
+        if voice_mode_idx < 0:
+            voice_mode_idx = 0
+        self.voice_mode_combo.setCurrentIndex(voice_mode_idx)
+        self.system_options["voice_input_mode"] = (
+            self.voice_mode_combo.currentData()
+        )
+
+        self.mini_ptt_hotkey_checkbox = QCheckBox(
+            "Enable global Push-to-Talk hotkey (auto-opens mini Speak bar)"
+        )
+        self.mini_ptt_hotkey_checkbox.setChecked(
+            bool(self.system_options.get("mini_ptt_hotkey_enabled", True))
+        )
+
+        mini_ptt_hotkey_label = QLabel(
+            "Global Push-to-Talk hotkey (hold to record, release to send — "
+            "e.g. f9, alt_r, <ctrl>+<alt>+v)"
+        )
+        self.mini_ptt_hotkey_edit = QLineEdit()
+        self.mini_ptt_hotkey_edit.setPlaceholderText("f9")
+        self.mini_ptt_hotkey_edit.setText(
+            str(self.system_options.get("mini_ptt_hotkey", "f9"))
+        )
+        self.mini_ptt_hotkey_edit.setEnabled(
+            self.mini_ptt_hotkey_checkbox.isChecked()
+        )
+
+        self.minimize_to_tray_checkbox.stateChanged.connect(
+            self.on_mini_panel_option_changed
+        )
+        self.edge_hover_checkbox.stateChanged.connect(
+            self.on_mini_panel_option_changed
+        )
+        self.mini_reply_strip_checkbox.stateChanged.connect(
+            self.on_mini_panel_option_changed
+        )
+        self.mini_clipboard_btn_checkbox.stateChanged.connect(
+            self.on_mini_panel_option_changed
+        )
+        self.mini_hotkey_edit.editingFinished.connect(
+            self.on_mini_panel_option_changed
+        )
+        self.voice_mode_combo.currentIndexChanged.connect(
+            self.on_voice_mode_changed
+        )
+        self.mini_ptt_hotkey_checkbox.stateChanged.connect(
+            self.on_mini_panel_option_changed
+        )
+        self.mini_ptt_hotkey_edit.editingFinished.connect(
+            self.on_mini_panel_option_changed
+        )
+
+        mini_opts_layout.addWidget(self.minimize_to_tray_checkbox)
+        mini_opts_layout.addWidget(self.edge_hover_checkbox)
+        mini_opts_layout.addWidget(self.mini_reply_strip_checkbox)
+        mini_opts_layout.addWidget(self.mini_clipboard_btn_checkbox)
+        mini_opts_layout.addWidget(mini_clipboard_hint)
+        mini_opts_layout.addWidget(mini_hotkey_label)
+        mini_opts_layout.addWidget(self.mini_hotkey_edit)
+        mini_opts_layout.addWidget(voice_mode_label)
+        mini_opts_layout.addWidget(self.voice_mode_combo)
+        mini_opts_layout.addWidget(self.mini_ptt_hotkey_checkbox)
+        mini_opts_layout.addWidget(mini_ptt_hotkey_label)
+        mini_opts_layout.addWidget(self.mini_ptt_hotkey_edit)
+        mini_opts_layout.addStretch()
+
         self.options_tabs.addTab(self.system_options_tab, "System Options")
         self.options_tabs.addTab(self.vision_options_tab, "Vision Options")
+        self.options_tabs.addTab(self.mini_panel_options_tab, "Mini Panel Options")
         self.options_tabs.addTab(self.character_customization_tab, "Character Customization")
         self.options_tabs.addTab(self.memory_options_tab, "Memory Options")
         self.options_tabs.currentChanged.connect(self._on_options_tab_changed)
@@ -1967,6 +2131,20 @@ class ChatWindow(QMainWindow):
         # is only available while the bridge is enabled in the options.
         self._sync_minecraft_widgets()
 
+        self.setWindowIcon(create_historia_tray_icon(self.project_root))
+
+        # Mini panel, right-edge sliding dock, system tray, and global hotkeys.
+        self.mini_panel = MiniPanelController(self)
+        self.mini_panel.apply_options(self.system_options)
+
+        # In-app shortcut to hide into tray / Mini Mode.
+        self._mini_mode_shortcut = QShortcut(
+            QKeySequence("Ctrl+Shift+H"),
+            self,
+        )
+        self._mini_mode_shortcut.activated.connect(self.enter_mini_mode)
+
+        self._sync_voice_button_labels()
         self.switch_page(0)
 
     # ========================================================
@@ -2579,6 +2757,85 @@ class ChatWindow(QMainWindow):
         )
 
     # ========================================================
+    # VIEWER SERVER LIFECYCLE & MINI PANEL INTEGRATION
+    # ========================================================
+
+    def acquire_viewer_server(self, owner: str) -> None:
+        """Ensure the local HTTP server is running while ``owner`` needs it."""
+        if not self._viewer_server_owners:
+            self.viewer_server.start()
+        self._viewer_server_owners.add(owner)
+
+    def release_viewer_server(self, owner: str) -> None:
+        """Stop the local HTTP server once no viewer owner remains."""
+        self._viewer_server_owners.discard(owner)
+        if not self._viewer_server_owners:
+            self.viewer_server.stop()
+
+    def suspend_main_model_viewer(self) -> None:
+        """Unload main window's 3D viewer while hidden in Mini Mode."""
+        if self.pages.currentIndex() == 1:
+            self._main_viewer_suspended = True
+            self.stop_viewer_speech()
+            self.model_webview.setUrl(QUrl("about:blank"))
+            self.release_viewer_server("main")
+
+    def resume_main_model_viewer_if_needed(self) -> None:
+        """Reload main window's 3D viewer if returning directly to Model tab."""
+        if self._main_viewer_suspended and self.pages.currentIndex() == 1:
+            self._main_viewer_suspended = False
+            try:
+                self.acquire_viewer_server("main")
+            except RuntimeError as exc:
+                QMessageBox.warning(self, "VRM Viewer Server", str(exc))
+                return
+            self.model_webview.setUrl(QUrl(self.viewer_url()))
+            self.model_overlay.raise_()
+        else:
+            self._main_viewer_suspended = False
+
+    def enter_mini_mode(self) -> None:
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.enter_mini_mode()
+
+    def quit_application(self) -> None:
+        """Completely shut down Historia (called from tray/edge Close)."""
+        self._force_quit = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def send_from_mini(self, text: str) -> None:
+        """Send a message (and any staged image) from the mini floating bar."""
+        if self.worker is not None and self.worker.isRunning():
+            if getattr(self, "mini_panel", None) is not None:
+                self.mini_panel.on_system_notice(
+                    "Wait for the current reply to finish first."
+                )
+            return
+
+        clean = str(text or "").strip()
+        if not clean and self._staged_image is None:
+            return
+
+        self.input_box.setPlainText(clean)
+        self.send_message()
+
+    def try_stage_clipboard_image_from_mini(self) -> bool:
+        """Stage the current clipboard image if one exists; return True if staged."""
+        try:
+            image = read_clipboard_image()
+        except Exception:
+            image = None
+
+        if image is None:
+            return False
+
+        self.stage_image(image, "paste")
+        return True
+
+    # ========================================================
     # PAGE SWITCH
     # ========================================================
 
@@ -2591,7 +2848,7 @@ class ChatWindow(QMainWindow):
 
             try:
 
-                self.viewer_server.start()
+                self.acquire_viewer_server("main")
 
             except RuntimeError as exc:
 
@@ -2603,6 +2860,7 @@ class ChatWindow(QMainWindow):
 
                 return
 
+            self._main_viewer_suspended = False
             self.model_webview.setUrl(
                 QUrl(
                     self.viewer_url()
@@ -2613,8 +2871,9 @@ class ChatWindow(QMainWindow):
 
         else:
 
+            self._main_viewer_suspended = False
             self.stop_viewer_speech()
-            self.viewer_server.stop()
+            self.release_viewer_server("main")
 
             self.model_webview.setUrl(
                 QUrl(
@@ -3152,8 +3411,169 @@ class ChatWindow(QMainWindow):
         self.instructions_edit.clear()
 
     # ========================================================
-    # VOICE
+    # VOICE (PUSH-TO-TALK + AUTO-VAD)
     # ========================================================
+
+    def _is_ptt_mode(self) -> bool:
+        return (
+            str(self.system_options.get("voice_input_mode", "ptt"))
+            .strip()
+            .lower()
+            != "vad"
+        )
+
+    def _sync_voice_button_labels(self) -> None:
+        if self._is_ptt_mode():
+            self.voice_button.setText("Hold Voice")
+            self.voice_button.setToolTip(
+                "Press and hold to speak; release to send (Push-to-Talk)."
+            )
+            self.hud_voice_button.setText("Hold")
+            self.hud_voice_button.setToolTip(
+                "Press and hold to speak; release to send (Push-to-Talk)."
+            )
+        else:
+            self.voice_button.setText("Voice")
+            self.voice_button.setToolTip(
+                "Click to start/stop automatic voice detection."
+            )
+            self.hud_voice_button.setText("Voice")
+            self.hud_voice_button.setToolTip(
+                "Click to start/stop automatic voice detection."
+            )
+
+    def _on_voice_button_pressed(self) -> None:
+        if self._is_ptt_mode():
+            self.start_ptt_capture(source="main")
+
+    def _on_voice_button_released(self) -> None:
+        if self._is_ptt_mode():
+            self.finish_ptt_capture()
+
+    def _on_voice_button_clicked(self) -> None:
+        if not self._is_ptt_mode():
+            self.toggle_voice_capture()
+
+    def start_ptt_capture(self, source: str = "main") -> None:
+        if self.ptt_worker is not None and self.ptt_worker.isRunning():
+            return
+        if self.voice_worker is not None and self.voice_worker.isRunning():
+            return
+        if self.worker is not None and self.worker.isRunning():
+            if source == "mini" and getattr(self, "mini_panel", None) is not None:
+                self.mini_panel.on_system_notice(
+                    "Wait for the current reply before speaking."
+                )
+            elif not (
+                getattr(self, "mini_panel", None) is not None
+                and self.mini_panel.is_in_mini_mode
+            ):
+                QMessageBox.information(
+                    self,
+                    "Busy",
+                    "Wait for the current reply before starting voice capture.",
+                )
+            return
+
+        self._ptt_source = source
+        self.voice_input_backup = self.input_box.toPlainText()
+        self.voice_placeholder_backup = self.input_box.placeholderText()
+
+        self.input_box.setPlaceholderText(
+            "Recording (Push-to-Talk)... release to send."
+        )
+        self.voice_button.setText("Recording...")
+        self.hud_voice_button.setText("Rec...")
+
+        self.send_button.setEnabled(False)
+        self.hud_send_button.setEnabled(False)
+        self.screenshot_button.setEnabled(False)
+        self.hud_screenshot_button.setEnabled(False)
+        self.reset_button.setEnabled(False)
+
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.set_ptt_state("recording", 0.0)
+
+        worker = PushToTalkWorker()
+        worker.audio_level.connect(self._on_ptt_audio_level)
+        worker.transcribing.connect(self._on_ptt_transcribing)
+        worker.final_text.connect(self._on_ptt_final_text)
+        worker.no_speech.connect(self._on_ptt_no_speech)
+        worker.failed.connect(self._on_ptt_failed)
+        worker.finished.connect(self._on_ptt_finished)
+        self.ptt_worker = worker
+        worker.start()
+
+    def finish_ptt_capture(self) -> None:
+        if self.ptt_worker is not None and self.ptt_worker.isRunning():
+            self.ptt_worker.finish_recording()
+
+    def cancel_ptt_if_recording(self) -> None:
+        if self.ptt_worker is not None and self.ptt_worker.isRunning():
+            self.ptt_worker.cancel()
+
+    def _on_ptt_audio_level(self, level: float) -> None:
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.set_ptt_state("recording", level)
+
+    def _on_ptt_transcribing(self) -> None:
+        self.input_box.setPlaceholderText("Transcribing...")
+        self.voice_button.setText("Transcribing...")
+        self.voice_button.setEnabled(False)
+        self.hud_voice_button.setText("...")
+        self.hud_voice_button.setEnabled(False)
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.set_ptt_state("transcribing")
+
+    def _on_ptt_final_text(self, text: str) -> None:
+        transcript = str(text or "").strip()
+        self.input_box.setPlaceholderText(self.voice_placeholder_backup)
+        if not transcript:
+            self._on_ptt_no_speech()
+            return
+
+        self.input_box.setPlainText(transcript)
+        self.hud_input.setPlainText(transcript)
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.set_ptt_state("busy")
+        self.send_message()
+
+    def _on_ptt_no_speech(self) -> None:
+        self.input_box.setPlaceholderText(self.voice_placeholder_backup)
+        self.input_box.setPlainText(self.voice_input_backup)
+        if self._ptt_source == "mini" and getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.on_system_notice(
+                "Hold the Push-to-Talk button while speaking."
+            )
+        else:
+            self.append_system_message(
+                "No speech detected (hold the button while speaking)."
+            )
+        self.restore_buttons()
+
+    def _on_ptt_failed(self, message: str) -> None:
+        self.input_box.setPlaceholderText(self.voice_placeholder_backup)
+        self.input_box.setPlainText(self.voice_input_backup)
+        self.append_system_message(f"Speech recognition failed: {message}")
+        if (
+            getattr(self, "mini_panel", None) is not None
+            and (self._ptt_source == "mini" or self.mini_panel.is_in_mini_mode)
+        ):
+            self.mini_panel.on_system_notice(
+                f"Speech recognition failed: {message}"
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "Speech recognition error",
+                message,
+            )
+        self.restore_buttons()
+
+    def _on_ptt_finished(self) -> None:
+        self.ptt_worker = None
+        if self.worker is None or not self.worker.isRunning():
+            self.restore_buttons()
 
     def toggle_voice_capture(
         self,
@@ -3347,13 +3767,7 @@ class ChatWindow(QMainWindow):
 
         self.voice_worker = None
 
-        self.voice_button.setText(
-            "Voice"
-        )
-
-        self.hud_voice_button.setText(
-            "Voice"
-        )
+        self._sync_voice_button_labels()
 
         if (
             self.worker is None
@@ -3394,26 +3808,37 @@ class ChatWindow(QMainWindow):
             True
         )
 
-        self.voice_button.setText(
-            "Voice"
-        )
+        self._sync_voice_button_labels()
 
-        self.hud_voice_button.setText(
-            "Voice"
-        )
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.sync_busy_state(False)
+            self.mini_panel.set_ptt_state("idle")
 
     # ========================================================
     # VRM SPEECH / LIP SYNC
     # ========================================================
+
+    def _active_model_webview(self) -> QWebEngineView | None:
+        if getattr(self, "mini_panel", None) is not None:
+            mini_view = self.mini_panel.active_model_webview()
+            if mini_view is not None:
+                return mini_view
+        if getattr(self, "pages", None) is not None and self.pages.currentIndex() == 1:
+            return self.model_webview
+        return None
 
     def _run_viewer_javascript(
         self,
         javascript: str,
     ) -> None:
 
+        target_view = self._active_model_webview()
+        if target_view is None:
+            return
+
         try:
 
-            self.model_webview.page().runJavaScript(
+            target_view.page().runJavaScript(
                 javascript
             )
         except Exception:
@@ -3527,6 +3952,8 @@ class ChatWindow(QMainWindow):
             self._staged_image = None
             self._staged_source = ""
             self.image_preview_frame.hide()
+            if getattr(self, "mini_panel", None) is not None:
+                self.mini_panel.sync_staged_image(None)
 
             self._send_screenshot_now(
                 staged_image,
@@ -3650,6 +4077,10 @@ class ChatWindow(QMainWindow):
         # A new turn: she has not spoken in the game for it yet, which is what
         # decides later whether her reply is mirrored into the world too.
         self._game_said_this_turn = False
+
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.sync_busy_state(True)
+            self.mini_panel.on_reply_started()
 
         self.worker = ChatWorker(
             self.agent,
@@ -3965,20 +4396,25 @@ class ChatWindow(QMainWindow):
         self._staged_image = None
         self._staged_source = ""
         self.image_preview_frame.hide()
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.sync_staged_image(None)
 
     def _update_image_preview(self) -> None:
         """Refresh the preview frame for the currently staged image."""
         if self._staged_image is None:
             self.image_preview_frame.hide()
+            if getattr(self, "mini_panel", None) is not None:
+                self.mini_panel.sync_staged_image(None)
             return
 
-        self.image_preview_label.setPixmap(
-            self._pil_to_scaled_pixmap(
-                self._staged_image,
-                max_width=220,
-            )
+        pixmap = self._pil_to_scaled_pixmap(
+            self._staged_image,
+            max_width=220,
         )
+        self.image_preview_label.setPixmap(pixmap)
         self.image_preview_frame.show()
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.sync_staged_image(pixmap)
 
     # ========================================================
     # AUTO SCREENSHOT (after every reply, option 3)
@@ -4051,6 +4487,9 @@ class ChatWindow(QMainWindow):
 
         self.scroll_chat_to_bottom()
 
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.on_reply_token(token)
+
         if self.system_options.get("tts_enabled", True):
             self.tts.feed_text(token)
 
@@ -4077,6 +4516,9 @@ class ChatWindow(QMainWindow):
         self._report_turn_cost()
 
         self.tts.finish_response()
+
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.on_reply_finished()
 
         self.restore_buttons()
 
@@ -4154,11 +4596,17 @@ class ChatWindow(QMainWindow):
             f"Request failed: {message}"
         )
 
-        QMessageBox.warning(
-            self,
-            "Request failed",
-            message,
-        )
+        if (
+            getattr(self, "mini_panel", None) is not None
+            and self.mini_panel.is_in_mini_mode
+        ):
+            self.mini_panel.on_system_notice(f"Request failed: {message}")
+        else:
+            QMessageBox.warning(
+                self,
+                "Request failed",
+                message,
+            )
 
         self.restore_buttons()
 
@@ -4198,6 +4646,22 @@ class ChatWindow(QMainWindow):
         event,
     ) -> None:
 
+        # When minimize-to-tray is enabled and the user pressed the window X
+        # button (not Quit from the tray/edge dock), hide into background Mini
+        # Mode instead of terminating Historia.
+        if (
+            not self._force_quit
+            and bool(self.system_options.get("minimize_to_tray_on_close", True))
+            and getattr(self, "mini_panel", None) is not None
+        ):
+            event.ignore()
+            self.enter_mini_mode()
+            return
+
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.shutdown()
+
+        self._viewer_server_owners.clear()
         self.viewer_server.stop()
 
         # The mindcraft process tree goes down with the app: the bridge
@@ -4215,6 +4679,17 @@ class ChatWindow(QMainWindow):
 
         self.tts.stop()
         self.stop_viewer_speech()
+
+        if (
+            self.ptt_worker is not None
+            and self.ptt_worker.isRunning()
+        ):
+
+            self.ptt_worker.cancel()
+
+            self.ptt_worker.wait(
+                2000
+            )
 
         if (
             self.voice_worker is not None
@@ -4258,6 +4733,44 @@ class ChatWindow(QMainWindow):
     def on_tts_toggled(self, state: int) -> None:
         enabled = (state == Qt.CheckState.Checked.value)
         self.system_options["tts_enabled"] = enabled
+        self.save_system_options()
+
+    # --- Mini Panel Options handlers ---
+    def on_mini_panel_option_changed(self, *_args) -> None:
+        self.system_options["minimize_to_tray_on_close"] = (
+            self.minimize_to_tray_checkbox.isChecked()
+        )
+        self.system_options["edge_dock_hover_expand"] = (
+            self.edge_hover_checkbox.isChecked()
+        )
+        self.system_options["mini_show_reply_strip"] = (
+            self.mini_reply_strip_checkbox.isChecked()
+        )
+        self.system_options["mini_show_clipboard_shot_button"] = (
+            self.mini_clipboard_btn_checkbox.isChecked()
+        )
+        self.system_options["mini_panel_hotkey"] = (
+            self.mini_hotkey_edit.text().strip()
+        )
+        ptt_hotkey_enabled = self.mini_ptt_hotkey_checkbox.isChecked()
+        self.system_options["mini_ptt_hotkey_enabled"] = ptt_hotkey_enabled
+        self.mini_ptt_hotkey_edit.setEnabled(ptt_hotkey_enabled)
+        self.system_options["mini_ptt_hotkey"] = (
+            self.mini_ptt_hotkey_edit.text().strip()
+        )
+
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.apply_options(self.system_options)
+        self.save_system_options()
+
+    def on_voice_mode_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        mode = self.voice_mode_combo.itemData(index)
+        if not mode:
+            return
+        self.system_options["voice_input_mode"] = str(mode)
+        self._sync_voice_button_labels()
         self.save_system_options()
 
     # --- Web Search API options ---
@@ -4469,20 +4982,25 @@ class ChatWindow(QMainWindow):
 
     # --- Viewer URL ---
 
-    def viewer_url(self) -> str:
+    def viewer_url(self, transparent: bool = False) -> str:
         """Build the viewer page URL with the selected VRM model."""
         model = self.selected_vrm_model or self.default_vrm_model
-        return (
+        url = (
             "http://127.0.0.1:8000/ui/viewer.html?model="
             f"{urllib.parse.quote(model, safe='')}"
         )
+        if transparent:
+            url += "&transparent=1"
+        return url
 
     def _reload_model_viewer_if_active(self) -> None:
         """Reload the model page (with the new model) when it is the
         page the user is currently looking at."""
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.reload_model_if_active()
         if getattr(self, "pages", None) is None:
             return
-        if self.pages.currentIndex() == 1:
+        if self.pages.currentIndex() == 1 and not self._main_viewer_suspended:
             self.model_webview.setUrl(QUrl(self.viewer_url()))
 
     # --- Status ---
@@ -4667,6 +5185,10 @@ class ChatWindow(QMainWindow):
 def run_app() -> None:
 
     app = QApplication([])
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(
+        create_historia_tray_icon(Path(__file__).resolve().parent.parent)
+    )
 
     window = ChatWindow()
 

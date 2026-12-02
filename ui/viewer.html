@@ -21,10 +21,16 @@
             background: #222222;
         }
 
+        html.transparent-mode,
+        html.transparent-mode body {
+            background: transparent !important;
+        }
+
         canvas {
             display: block;
             width: 100vw;
             height: 100vh;
+            background: transparent;
         }
 
         /* --------------------------------------------------------
@@ -39,6 +45,10 @@
             justify-content: center;
             background: #222222;
             transition: opacity 0.35s ease;
+        }
+
+        html.transparent-mode #loading-screen {
+            background: transparent !important;
         }
 
         #loading-screen.hidden {
@@ -92,6 +102,15 @@
             word-break: break-word;
         }
     </style>
+    <script>
+        (function () {
+            const params = new URLSearchParams(window.location.search);
+            const t = (params.get('transparent') || '').toLowerCase();
+            if (t === '1' || t === 'true' || t === 'yes') {
+                document.documentElement.classList.add('transparent-mode');
+            }
+        })();
+    </script>
 </head>
 
 <body>
@@ -165,9 +184,20 @@
 
     const DEFAULT_VRM_MODEL_URL = '../assets/vrm/Historia.vrm';
 
-    const modelParameter =
-        new URLSearchParams(window.location.search)
-            .get('model');
+    const urlParams = new URLSearchParams(window.location.search);
+
+    const modelParameter = urlParams.get('model');
+
+    const transparentParameter = (urlParams.get('transparent') || '').toLowerCase();
+    const isTransparentMode = (
+        transparentParameter === '1'
+        || transparentParameter === 'true'
+        || transparentParameter === 'yes'
+    );
+
+    if (isTransparentMode) {
+        document.documentElement.classList.add('transparent-mode');
+    }
 
     const VRM_MODEL_URL =
         (modelParameter && modelParameter.trim().length > 0)
@@ -189,8 +219,13 @@
 
     const renderer = new THREE.WebGLRenderer({
         antialias: true,
-        alpha: false
+        alpha: isTransparentMode,
+        premultipliedAlpha: true
     });
+
+    if (isTransparentMode) {
+        renderer.setClearColor(0x000000, 0);
+    }
 
     renderer.setPixelRatio(window.devicePixelRatio);
 
@@ -223,8 +258,15 @@
         20.0
     );
 
-	camera.position.set(0.0, 1.35, 1.10);
-	camera.lookAt(0.0, 1.35, 0.0);
+    if (isTransparentMode) {
+        // Slightly wider portrait framing for the compact floating overlay
+        // so Historia's head, hair, and upper body fit cleanly.
+        camera.position.set(0.0, 1.38, 1.28);
+        camera.lookAt(0.0, 1.30, 0.0);
+    } else {
+        camera.position.set(0.0, 1.35, 1.10);
+        camera.lookAt(0.0, 1.35, 0.0);
+    }
 
 
     // ------------------------------------------------------------
@@ -233,10 +275,13 @@
 
     const scene = new THREE.Scene();
 
-    scene.background = new THREE.Color(0x222222);
+    scene.background = isTransparentMode
+        ? null
+        : new THREE.Color(0x222222);
 
     // Background / environment group
     const backgroundGroup = new THREE.Group();
+    backgroundGroup.visible = !isTransparentMode;
 
     scene.add(backgroundGroup);
 
@@ -1656,7 +1701,16 @@
         resetPose,
 
         // State
-        getCurrentAction
+        getCurrentAction,
+
+        // Transparency toggle (requires alpha-enabled WebGL context)
+        setTransparentMode: function (enabled) {
+            const flag = Boolean(enabled);
+            document.documentElement.classList.toggle('transparent-mode', flag);
+            backgroundGroup.visible = !flag;
+            scene.background = flag ? null : new THREE.Color(0x222222);
+            renderer.setClearColor(0x000000, flag ? 0 : 1);
+        }
 
     };
 
@@ -1814,8 +1868,10 @@
         // Keep the renderer completely hidden until every startup asset is ready.
         hideRendererForLoading();
 
-        // Start the background load immediately.
-        const backgroundPromise = loadBackground();
+        // Start the background load only when not in transparent character-only mode.
+        const backgroundPromise = isTransparentMode
+            ? Promise.resolve(null)
+            : loadBackground();
 
         // Load the VRM first because VRMA clips must be retargeted to it.
         // A failure here is fatal: the user must be told on screen.

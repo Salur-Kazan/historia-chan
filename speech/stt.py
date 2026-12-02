@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import queue
+import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -96,6 +99,210 @@ class SpeechRecognitionConfig:
     # Number of consecutive compatible Whisper results required
     # before text is considered stable.
     stable_iterations: int = 2
+
+    # ---------------------------------------------------------
+    # Push-to-Talk
+    # ---------------------------------------------------------
+
+    # Maximum length of a single Push-to-Talk recording (seconds).
+    ptt_max_seconds: float = 120.0
+
+    # Hold shorter than this (seconds) is treated as an accidental tap.
+    ptt_min_seconds: float = 0.18
+
+
+# =============================================================
+# SHARED WHISPER MODEL CACHE
+# =============================================================
+
+_WHISPER_MODEL_CACHE: dict[tuple[str, str, str], WhisperModel] = {}
+_WHISPER_CACHE_LOCK = threading.Lock()
+_DLL_DIRS_REGISTERED = False
+_DLL_DIR_HANDLES: list[object] = []
+
+
+def _register_cuda_dll_directories() -> None:
+    """Add bundled nvidia/*/bin and torch/lib dirs on Windows if present."""
+    global _DLL_DIRS_REGISTERED
+    if _DLL_DIRS_REGISTERED or sys.platform != "win32":
+        return
+    _DLL_DIRS_REGISTERED = True
+
+    add_dll_dir = getattr(os, "add_dll_directory", None)
+    if add_dll_dir is None:
+        return
+
+    candidates: list[Path] = []
+    for base in sys.path:
+        if not base:
+            continue
+        p = Path(base)
+        if not p.is_dir():
+            continue
+        for sub in (
+            p / "nvidia" / "cublas" / "bin",
+            p / "nvidia" / "cudnn" / "bin",
+            p / "nvidia" / "cuda_runtime" / "bin",
+            p / "torch" / "lib",
+        ):
+            if sub.is_dir():
+                candidates.append(sub)
+
+    seen: set[str] = set()
+    for folder in candidates:
+        resolved = str(folder.resolve())
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            _DLL_DIR_HANDLES.append(add_dll_dir(resolved))
+        except OSError:
+            pass
+
+
+def _cuda_runtime_libraries_available() -> bool:
+    """Return True if the cuBLAS 12 library required by CTranslate2 can load."""
+    _register_cuda_dll_directories()
+    lib_names = (
+        ("cublas64_12.dll",)
+        if sys.platform == "win32"
+        else ("libcublas.so.12", "libcublas.so")
+    )
+    for name in lib_names:
+        try:
+            ctypes.CDLL(name)
+            return True
+        except OSError:
+            continue
+
+    # On Linux, pip-installed nvidia-cublas-cu12 places libcublas.so.12 under
+    # site-packages/nvidia/cublas/lib rather than system ldconfig paths.
+    if sys.platform != "win32":
+        for base in sys.path:
+            if not base:
+                continue
+            for rel in (
+                Path("nvidia/cublas/lib/libcublas.so.12"),
+                Path("torch/lib/libcublas.so.12"),
+            ):
+                candidate = Path(base) / rel
+                if candidate.is_file():
+                    try:
+                        ctypes.CDLL(str(candidate), mode=ctypes.RTLD_GLOBAL)
+                        return True
+                    except OSError:
+                        continue
+
+    return False
+
+
+def _is_cuda_runtime_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in ("cublas", "cudnn", "cudart", "cuda", "nvrtc", "dll")
+    )
+
+
+def _resolve_device_and_compute_type(
+    config: SpeechRecognitionConfig,
+) -> tuple[str, str]:
+    """Pick a supported (device, compute_type) for the installed ctranslate2."""
+    device = str(config.device or "cpu").strip().lower()
+    requested = str(config.compute_type or "float16").strip().lower()
+
+    if device == "cuda" and not _cuda_runtime_libraries_available():
+        device = "cpu"
+
+    try:
+        import ctranslate2
+
+        if device == "cuda" and ctranslate2.get_cuda_device_count() <= 0:
+            device = "cpu"
+
+        supported = set(ctranslate2.get_supported_compute_types(device))
+    except Exception:
+        return device, ("int8" if device == "cpu" and requested == "float16" else requested)
+
+    if requested in supported:
+        return device, requested
+
+    fallback_order = (
+        ("float16", "int8_float16", "int8_float32", "float32", "int8")
+        if device == "cuda"
+        else ("int8", "int8_float32", "float32", "int16")
+    )
+    for candidate in fallback_order:
+        if candidate in supported:
+            return device, candidate
+
+    return device, requested
+
+
+def get_whisper_model(
+    config: SpeechRecognitionConfig,
+    force_cpu: bool = False,
+) -> WhisperModel:
+    """Load and cache a WhisperModel instance per (model, device, compute_type).
+
+    Avoids reloading multi-GB weights from disk/VRAM on every voice capture,
+    which is essential for responsive Push-to-Talk, and automatically falls
+    back to a supported compute type / CPU if CUDA libraries or the requested
+    compute type aren't supported on this machine.
+    """
+    if force_cpu:
+        device, compute_type = "cpu", "int8"
+    else:
+        device, compute_type = _resolve_device_and_compute_type(config)
+
+    key = (config.model_name, device, compute_type)
+
+    with _WHISPER_CACHE_LOCK:
+        cached = _WHISPER_MODEL_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+        attempts: list[tuple[str, str]] = [(device, compute_type)]
+        if device == "cuda":
+            for fallback_ct in ("int8_float32", "float32", "int8"):
+                if (device, fallback_ct) not in attempts:
+                    attempts.append((device, fallback_ct))
+            attempts.append(("cpu", "int8"))
+        elif compute_type != "float32":
+            attempts.append((device, "float32"))
+
+        last_exc: Exception | None = None
+        for try_device, try_compute in attempts:
+            try_key = (config.model_name, try_device, try_compute)
+            cached = _WHISPER_MODEL_CACHE.get(try_key)
+            if cached is not None:
+                return cached
+            try:
+                model = WhisperModel(
+                    config.model_name,
+                    device=try_device,
+                    compute_type=try_compute,
+                )
+                _WHISPER_MODEL_CACHE[key] = model
+                _WHISPER_MODEL_CACHE[try_key] = model
+                return model
+            except (ValueError, RuntimeError, OSError) as exc:
+                last_exc = exc
+                continue
+
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Failed to initialize WhisperModel.")
+
+
+def _invalidate_cuda_cache_for_model(model_name: str) -> None:
+    with _WHISPER_CACHE_LOCK:
+        stale = [
+            k for k in _WHISPER_MODEL_CACHE
+            if k[0] == model_name and k[1] == "cuda"
+        ]
+        for k in stale:
+            _WHISPER_MODEL_CACHE.pop(k, None)
 
 
 class SpeechRecognitionWorker(QThread):
@@ -371,6 +578,25 @@ class SpeechRecognitionWorker(QThread):
             return " ".join(pieces).strip()
 
         except Exception as exc:
+            if _is_cuda_runtime_error(exc):
+                _invalidate_cuda_cache_for_model(self.config.model_name)
+                cpu_model = get_whisper_model(self.config, force_cpu=True)
+                segments, _ = cpu_model.transcribe(
+                    audio,
+                    language=self.config.language,
+                    task="transcribe",
+                    beam_size=self.config.beam_size,
+                    word_timestamps=False,
+                    condition_on_previous_text=False,
+                    temperature=0.0,
+                    vad_filter=True,
+                    vad_parameters={
+                        "min_silence_duration_ms": 500,
+                    },
+                )
+                return " ".join(
+                    seg.text.strip() for seg in segments if seg.text.strip()
+                ).strip()
             raise RuntimeError(
                 f"Whisper transcription failed: {exc}"
             ) from exc
@@ -453,14 +679,10 @@ class SpeechRecognitionWorker(QThread):
     def run(self) -> None:
         try:
             # -------------------------------------------------
-            # Load Whisper
+            # Load Whisper (cached across recordings)
             # -------------------------------------------------
 
-            model = WhisperModel(
-                self.config.model_name,
-                device=self.config.device,
-                compute_type=self.config.compute_type,
-            )
+            model = get_whisper_model(self.config)
 
             # -------------------------------------------------
             # Audio configuration
@@ -751,3 +973,189 @@ class SpeechRecognitionWorker(QThread):
             self.failed.emit(
                 str(exc)
             )
+
+
+class PushToTalkWorker(QThread):
+    """Hold-to-speak microphone recorder -> single-pass Whisper transcription.
+
+    Unlike :class:`SpeechRecognitionWorker`, recording starts immediately when
+    the worker begins and continues for as long as the user holds the
+    Push-to-Talk button/hotkey (ignoring pauses/silence in the middle of an
+    utterance). Calling :meth:`finish_recording` closes the microphone stream
+    immediately and transcribes the entire captured utterance once.
+    """
+
+    recording_started = Signal()
+    audio_level = Signal(float)
+    transcribing = Signal()
+    final_text = Signal(str)
+    no_speech = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        config: Optional[SpeechRecognitionConfig] = None,
+    ) -> None:
+        super().__init__()
+
+        self.config = config or SpeechRecognitionConfig()
+        self._finish_event = threading.Event()
+        self._cancel_event = threading.Event()
+        self._chunks_lock = threading.Lock()
+        self._chunks: list[np.ndarray] = []
+        self._total_frames: int = 0
+        self._max_frames: int = max(
+            1,
+            int(self.config.sample_rate * self.config.ptt_max_seconds),
+        )
+        self._last_level_emit: float = 0.0
+        self._stream_error: Optional[str] = None
+
+    # =========================================================
+    # Public control
+    # =========================================================
+
+    def finish_recording(self) -> None:
+        """Stop capturing audio and transcribe what was recorded."""
+        self._finish_event.set()
+
+    def stop(self) -> None:
+        """Alias for :meth:`finish_recording` for compatibility."""
+        self.finish_recording()
+
+    def cancel(self) -> None:
+        """Abort recording immediately without transcribing."""
+        self._cancel_event.set()
+        self._finish_event.set()
+
+    # =========================================================
+    # Audio callback
+    # =========================================================
+
+    def _audio_callback(
+        self,
+        indata: np.ndarray,
+        frames: int,
+        time_info,
+        status,
+    ) -> None:
+        if self._finish_event.is_set() or self._cancel_event.is_set():
+            return
+
+        try:
+            audio = np.asarray(indata[:, 0], dtype=np.float32).copy()
+            with self._chunks_lock:
+                if self._total_frames < self._max_frames:
+                    remaining = self._max_frames - self._total_frames
+                    if audio.size > remaining:
+                        audio = audio[:remaining]
+                    self._chunks.append(audio)
+                    self._total_frames += audio.size
+                else:
+                    self._finish_event.set()
+
+            now = time.monotonic()
+            if now - self._last_level_emit >= 0.05:
+                self._last_level_emit = now
+                rms = SpeechRecognitionWorker._chunk_energy(audio)
+                # Normalize roughly into [0.0, 1.0] for UI pulse feedback.
+                level = min(1.0, rms * 12.0)
+                self.audio_level.emit(level)
+        except Exception as exc:
+            self._stream_error = str(exc)
+
+    # =========================================================
+    # Whisper helper
+    # =========================================================
+
+    def _transcribe(self, model: WhisperModel, audio: np.ndarray) -> str:
+        if audio.size == 0:
+            return ""
+
+        segments, _ = model.transcribe(
+            audio,
+            language=self.config.language,
+            task="transcribe",
+            beam_size=self.config.beam_size,
+            word_timestamps=False,
+            condition_on_previous_text=True,
+            temperature=0.0,
+            vad_filter=True,
+            vad_parameters={
+                "min_silence_duration_ms": 500,
+            },
+        )
+
+        pieces = []
+        for segment in segments:
+            text = segment.text.strip()
+            if text:
+                pieces.append(text)
+        return " ".join(pieces).strip()
+
+    # =========================================================
+    # Main worker
+    # =========================================================
+
+    def run(self) -> None:
+        try:
+            chunk_frames = max(
+                1,
+                int(self.config.sample_rate * self.config.chunk_seconds),
+            )
+
+            # Open the microphone IMMEDIATELY before loading Whisper so the
+            # user's first words are never clipped on the first recording.
+            with sd.InputStream(
+                samplerate=self.config.sample_rate,
+                channels=1,
+                dtype="float32",
+                blocksize=chunk_frames,
+                callback=self._audio_callback,
+            ):
+                self.recording_started.emit()
+                while not self._finish_event.is_set():
+                    if self._stream_error:
+                        raise RuntimeError(self._stream_error)
+                    self._finish_event.wait(timeout=0.05)
+
+            self.audio_level.emit(0.0)
+
+            if self._cancel_event.is_set():
+                return
+
+            with self._chunks_lock:
+                recorded_chunks = list(self._chunks)
+                total_frames = self._total_frames
+
+            min_frames = int(
+                self.config.sample_rate * self.config.ptt_min_seconds
+            )
+            if not recorded_chunks or total_frames < min_frames:
+                self.no_speech.emit()
+                return
+
+            self.transcribing.emit()
+            full_audio = SpeechRecognitionWorker._concatenate(recorded_chunks)
+            model = get_whisper_model(self.config)
+            try:
+                transcript = self._transcribe(model, full_audio).strip()
+            except Exception as exc:
+                if _is_cuda_runtime_error(exc):
+                    _invalidate_cuda_cache_for_model(self.config.model_name)
+                    cpu_model = get_whisper_model(self.config, force_cpu=True)
+                    transcript = self._transcribe(cpu_model, full_audio).strip()
+                else:
+                    raise
+
+            if self._cancel_event.is_set():
+                return
+
+            if transcript:
+                self.final_text.emit(transcript)
+            else:
+                self.no_speech.emit()
+
+        except Exception as exc:
+            if not self._cancel_event.is_set():
+                self.failed.emit(str(exc))

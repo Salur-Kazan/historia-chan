@@ -25,3 +25,4 @@ discord_bot.py
 /bin/
 *.apk
 *.aab
+.vscode/settings.json

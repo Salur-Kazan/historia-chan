@@ -75,6 +75,13 @@ from llm.server_manager import (
     STATE_STOPPING,
 )
 from tools.global_hotkey import GlobalHotkeyBridge, GlobalPushToTalkBridge
+from ui.linux_panel_helper import (
+    EDGE_DOCK_WINDOW_TITLE,
+    MINI_FLOATING_WINDOW_TITLE,
+    LinuxPanelHelper,
+    is_wayland_platform as _is_wayland_platform,
+    panel_window_flags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -82,13 +89,6 @@ logger = logging.getLogger(__name__)
 # ============================================================
 # PLATFORM HELPERS
 # ============================================================
-
-def _is_wayland_platform() -> bool:
-    try:
-        name = QGuiApplication.platformName() or ""
-    except Exception:
-        return False
-    return name.lower().startswith("wayland")
 
 
 def _primary_available_geometry() -> QRect:
@@ -174,6 +174,7 @@ class _EdgeHandleWidget(QWidget):
 
     clicked = Signal()
     drag_moved = Signal(int)  # global Y
+    system_drag_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -184,6 +185,7 @@ class _EdgeHandleWidget(QWidget):
         self._expanded = False
         self._hovered = False
         self._press_global_y: int | None = None
+        self._press_local_y: int | None = None
         self._dragging = False
 
     def set_expanded(self, expanded: bool) -> None:
@@ -273,6 +275,7 @@ class _EdgeHandleWidget(QWidget):
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._press_global_y = int(event.globalPosition().y())
+            self._press_local_y = int(event.position().y())
             self._dragging = False
             event.accept()
             return
@@ -280,19 +283,35 @@ class _EdgeHandleWidget(QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         if self._press_global_y is not None:
-            current_y = int(event.globalPosition().y())
-            if abs(current_y - self._press_global_y) > 6:
-                self._dragging = True
-            if self._dragging:
-                self.drag_moved.emit(current_y)
-                event.accept()
-                return
+            if _is_wayland_platform():
+                local_y = int(event.position().y())
+                if (
+                    self._press_local_y is not None
+                    and abs(local_y - self._press_local_y) > 6
+                ):
+                    # Compositor grabs the pointer during startSystemMove() and
+                    # may not deliver mouseReleaseEvent back to Qt.
+                    self._press_global_y = None
+                    self._press_local_y = None
+                    self._dragging = False
+                    self.system_drag_requested.emit()
+                    event.accept()
+                    return
+            else:
+                current_y = int(event.globalPosition().y())
+                if abs(current_y - self._press_global_y) > 6:
+                    self._dragging = True
+                if self._dragging:
+                    self.drag_moved.emit(current_y)
+                    event.accept()
+                    return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             was_dragging = self._dragging
             self._press_global_y = None
+            self._press_local_y = None
             self._dragging = False
             if not was_dragging:
                 self.clicked.emit()
@@ -328,14 +347,17 @@ class EdgeDockWidget(QWidget):
     EXPANDED_WIDTH = TOTAL_WIDTH
     EXPANDED_HEIGHT = DOCK_HEIGHT
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        linux_helper: LinuxPanelHelper | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._linux_helper = linux_helper
 
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
+        self.setWindowTitle(EDGE_DOCK_WINDOW_TITLE)
+        self.setWindowFlags(panel_window_flags())
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self._dock_height = self.DOCK_HEIGHT
@@ -361,6 +383,7 @@ class EdgeDockWidget(QWidget):
         )
         self.handle.clicked.connect(self._on_handle_clicked)
         self.handle.drag_moved.connect(self._on_handle_dragged)
+        self.handle.system_drag_requested.connect(self._on_handle_system_drag)
         self.handle.setToolTip(
             "Historia Mini Panel (click to toggle, drag up/down to move)"
         )
@@ -560,7 +583,7 @@ class EdgeDockWidget(QWidget):
         return QPoint(left, top)
 
     def _update_mask(self) -> None:
-        """Restrict hit-testing & paint strictly to visible handle + drawer."""
+        """Restrict hit-testing (and non-Wayland paint) strictly to visible handle + drawer."""
         sx = self.slide_container.x()
         handle_rect = QRect(
             sx, self._handle_top, self.HANDLE_WIDTH, self.HANDLE_HEIGHT
@@ -575,19 +598,47 @@ class EdgeDockWidget(QWidget):
             if not visible_drawer.isEmpty():
                 region = region.united(QRegion(visible_drawer))
 
-        self.setMask(region)
+        if _is_wayland_platform():
+            # On Wayland, QWidget.setMask() clips QBackingStore painting so old
+            # pixels outside the shrunk mask are never cleared, while the
+            # compositor still composites the full surface buffer (leaving an
+            # unclickable "ghost" drawer). Setting the mask on QWindow instead
+            # updates wl_surface.set_input_region for click-through without
+            # clipping transparent buffer clearing.
+            win = self.windowHandle()
+            if win is not None:
+                win.setMask(region)
+            self.update()
+        else:
+            self.setMask(region)
+
+    def paintEvent(self, event) -> None:
+        if _is_wayland_platform():
+            painter = QPainter(self)
+            painter.setCompositionMode(
+                QPainter.CompositionMode.CompositionMode_Source
+            )
+            painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
+            painter.end()
+            return
+        super().paintEvent(event)
 
     def _dock_immediately(self, expanded: bool) -> None:
         self._anim.stop()
+        self._hover_open_timer.stop()
+        self._hover_close_timer.stop()
         self._expanded = expanded
         if not expanded:
             self._pinned_open = False
+            self.handle._hovered = False
         self.handle.set_expanded(expanded)
         self.drawer.setVisible(expanded)
         slide_x = 0 if expanded else self.DRAWER_WIDTH
         self.slide_container.move(slide_x, 0)
-        self.move(self._window_pos())
+        if not _is_wayland_platform():
+            self.move(self._window_pos())
         self._update_mask()
+        self.update()
 
     def snap_to_edge(self) -> None:
         """Re-align to the right edge (e.g. after monitor/resolution change)."""
@@ -663,10 +714,16 @@ class EdgeDockWidget(QWidget):
     def _on_handle_dragged(self, global_y: int) -> None:
         screen = self._screen_rect()
         self._anchor_center_y = max(
-            screen.top() + self.DOCK_HEIGHT // 2 + 8,
-            min(global_y, screen.bottom() - self.DOCK_HEIGHT // 2 - 8),
+            screen.top() + self._dock_height // 2 + 8,
+            min(global_y, screen.bottom() - self._dock_height // 2 - 8),
         )
-        self.move(self._window_pos())
+        if not _is_wayland_platform():
+            self.move(self._window_pos())
+
+    def _on_handle_system_drag(self) -> None:
+        handle = self.windowHandle()
+        if handle is not None:
+            handle.startSystemMove()
 
     def enterEvent(self, event) -> None:
         self._hover_close_timer.stop()
@@ -678,6 +735,21 @@ class EdgeDockWidget(QWidget):
         super().showEvent(event)
         self._update_mask()
         self.handle.update()
+        self.update()
+        QTimer.singleShot(0, self._on_post_show)
+
+    def hideEvent(self, event) -> None:
+        self._hover_open_timer.stop()
+        self._hover_close_timer.stop()
+        self.handle._hovered = False
+        super().hideEvent(event)
+
+    def _on_post_show(self) -> None:
+        if not self.isVisible():
+            return
+        self._update_mask()
+        if self._linux_helper is not None:
+            self._linux_helper.on_panel_shown(self, self._window_pos())
 
     def leaveEvent(self, event) -> None:
         self._hover_open_timer.stop()
@@ -739,14 +811,18 @@ class MiniFloatingWidget(QWidget):
     MODEL_WIDTH = 300
     MODEL_HEIGHT = 330
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        linux_helper: LinuxPanelHelper | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._linux_helper = linux_helper
+        self._last_target_pos: QPoint | None = None
 
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
+        self.setWindowTitle(MINI_FLOATING_WINDOW_TITLE)
+        self.setWindowFlags(panel_window_flags())
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         self._mode: str = "write"
@@ -1295,6 +1371,7 @@ class MiniFloatingWidget(QWidget):
             clamped = _clamp_point_to_virtual_desktop(
                 QPoint(new_x, new_y), width, hint_height
             )
+            self._last_target_pos = clamped
             if not _is_wayland_platform():
                 self.move(clamped)
 
@@ -1308,6 +1385,7 @@ class MiniFloatingWidget(QWidget):
         clamped = _clamp_point_to_virtual_desktop(
             QPoint(x, y), self.width(), self.height()
         )
+        self._last_target_pos = clamped
         if not _is_wayland_platform():
             self.move(clamped)
 
@@ -1528,11 +1606,22 @@ class MiniFloatingWidget(QWidget):
             clamped = _clamp_point_to_virtual_desktop(
                 target, self.width(), self.height()
             )
+            self._last_target_pos = clamped
             self.move(clamped)
             self._user_moved = True
             event.accept()
             return
         super().mouseMoveEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._on_post_show)
+
+    def _on_post_show(self) -> None:
+        if not self.isVisible():
+            return
+        if self._linux_helper is not None:
+            self._linux_helper.on_panel_shown(self, self._last_target_pos)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._drag_offset is not None:
@@ -1572,14 +1661,14 @@ class MiniPanelController(QObject):
         self.tray_icon.setToolTip("Historia-chan")
         self.tray_icon.activated.connect(self._on_tray_activated)
 
-        tray_menu = QMenu()
-        self.action_open = QAction("Open Historia", tray_menu)
-        self.action_write = QAction("Write to Historia", tray_menu)
-        self.action_speak = QAction("Speak to Historia", tray_menu)
-        self.action_toggle_edge = QAction("Show / Hide Edge Panel", tray_menu)
-        self.action_unload_llm = QAction("Unload LLM Now", tray_menu)
+        self._tray_menu = QMenu()
+        self.action_open = QAction("Open Historia", self._tray_menu)
+        self.action_write = QAction("Write to Historia", self._tray_menu)
+        self.action_speak = QAction("Speak to Historia", self._tray_menu)
+        self.action_toggle_edge = QAction("Show / Hide Edge Panel", self._tray_menu)
+        self.action_unload_llm = QAction("Unload LLM Now", self._tray_menu)
         self.action_unload_llm.setVisible(False)
-        self.action_quit = QAction("Quit Historia", tray_menu)
+        self.action_quit = QAction("Quit Historia", self._tray_menu)
 
         self.action_open.triggered.connect(self.exit_mini_mode)
         self.action_write.triggered.connect(self.open_write_bar)
@@ -1588,24 +1677,30 @@ class MiniPanelController(QObject):
         self.action_unload_llm.triggered.connect(self.main_window.unload_llm_now)
         self.action_quit.triggered.connect(self.main_window.quit_application)
 
-        tray_menu.addAction(self.action_open)
-        tray_menu.addSeparator()
-        tray_menu.addAction(self.action_write)
-        tray_menu.addAction(self.action_speak)
-        tray_menu.addAction(self.action_toggle_edge)
-        tray_menu.addAction(self.action_unload_llm)
-        tray_menu.addSeparator()
-        tray_menu.addAction(self.action_quit)
-        self.tray_icon.setContextMenu(tray_menu)
+        self._tray_menu.addAction(self.action_open)
+        self._tray_menu.addSeparator()
+        self._tray_menu.addAction(self.action_write)
+        self._tray_menu.addAction(self.action_speak)
+        self._tray_menu.addAction(self.action_toggle_edge)
+        self._tray_menu.addAction(self.action_unload_llm)
+        self._tray_menu.addSeparator()
+        self._tray_menu.addAction(self.action_quit)
+        self.tray_icon.setContextMenu(self._tray_menu)
 
-        self.edge_dock = EdgeDockWidget()
+        self._linux_helper = LinuxPanelHelper(
+            edge_handle_width=EdgeDockWidget.HANDLE_WIDTH,
+            dock_gap=16,
+        )
+        self._linux_helper.start()
+
+        self.edge_dock = EdgeDockWidget(linux_helper=self._linux_helper)
         self.edge_dock.open_main_requested.connect(self.exit_mini_mode)
         self.edge_dock.write_requested.connect(self.open_write_bar)
         self.edge_dock.speak_requested.connect(self.open_speak_bar)
         self.edge_dock.unload_llm_requested.connect(self.main_window.unload_llm_now)
         self.edge_dock.quit_requested.connect(self.main_window.quit_application)
 
-        self.floating = MiniFloatingWidget()
+        self.floating = MiniFloatingWidget(linux_helper=self._linux_helper)
         self.floating.send_text_requested.connect(self._on_mini_send_text)
         self.floating.paste_image_requested.connect(self._on_mini_paste_image)
         self.floating.attach_clipboard_requested.connect(
@@ -1726,6 +1821,9 @@ class MiniPanelController(QObject):
     def open_write_bar(self) -> None:
         if not self._in_mini_mode and self.main_window.isVisible():
             self.enter_mini_mode()
+        self.floating.setAttribute(
+            Qt.WidgetAttribute.WA_ShowWithoutActivating, False
+        )
         self.floating.set_mode("write")
         self.floating.position_near_dock(self.edge_dock.anchor_left_point())
         self.floating.show()
@@ -1736,6 +1834,9 @@ class MiniPanelController(QObject):
     def open_speak_bar(self, activate: bool = True) -> None:
         if not self._in_mini_mode and self.main_window.isVisible():
             self.enter_mini_mode()
+        self.floating.setAttribute(
+            Qt.WidgetAttribute.WA_ShowWithoutActivating, not activate
+        )
         self.floating.set_mode("speak")
         self.floating.position_near_dock(self.edge_dock.anchor_left_point())
         self.floating.show()
@@ -1786,6 +1887,9 @@ class MiniPanelController(QObject):
             # window is NOT active gives instant visual feedback over games/apps.
             if not self.main_window.isActiveWindow():
                 if not self.floating.isVisible() or self.floating.mode != "speak":
+                    self.floating.setAttribute(
+                        Qt.WidgetAttribute.WA_ShowWithoutActivating, True
+                    )
                     self.floating.set_mode("speak")
                     self.floating.position_near_dock(
                         self.edge_dock.anchor_left_point()
@@ -1883,3 +1987,4 @@ class MiniPanelController(QObject):
         self.floating.hide()
         self.edge_dock.hide()
         self.tray_icon.hide()
+        self._linux_helper.shutdown()

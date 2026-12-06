@@ -70,6 +70,7 @@ from llm.server_manager import (
     DEFAULT_IDLE_TIMEOUT_MINUTES,
     DEFAULT_MODEL_NAME,
     DEFAULT_PORT,
+    DEFAULT_VRAM_RESERVE_MB,
     LlamaServerManager,
     LlamaServerSettings,
     LlamaServerStatus,
@@ -319,6 +320,7 @@ class ChatWindow(QMainWindow):
             "llm_server_port": DEFAULT_PORT,
             "llm_ctx_size": DEFAULT_CTX_SIZE,
             "llm_gpu_layers": -1,
+            "llm_vram_reserve_mb": DEFAULT_VRAM_RESERVE_MB,
             "llm_extra_args": "",
             "llm_unload_policy": POLICY_IDLE,
             "llm_idle_timeout_minutes": DEFAULT_IDLE_TIMEOUT_MINUTES,
@@ -2972,13 +2974,47 @@ class ChatWindow(QMainWindow):
         self.input_box.setPlainText(clean)
         self.send_message()
 
-    def try_stage_clipboard_image_from_mini(self) -> bool:
-        """Stage the current clipboard image if one exists; return True if staged."""
+    def _read_clipboard_pil_image(self):
+        """Read a clipboard image via Pillow, falling back to Qt's clipboard on Linux."""
         try:
             image = read_clipboard_image()
         except Exception:
             image = None
 
+        if image is not None:
+            return image
+
+        try:
+            import io
+            from PIL import Image
+            from PySide6.QtCore import QBuffer, QIODevice
+            from PySide6.QtGui import QGuiApplication
+
+            clipboard = QGuiApplication.clipboard()
+            if clipboard is None:
+                return None
+
+            qimage = clipboard.image()
+            if qimage is None or qimage.isNull():
+                return None
+
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            if not qimage.save(buf, "PNG"):
+                return None
+            raw = bytes(buf.data())
+            buf.close()
+            if not raw:
+                return None
+            pil_img = Image.open(io.BytesIO(raw))
+            pil_img.load()
+            return pil_img
+        except Exception:
+            return None
+
+    def try_stage_clipboard_image_from_mini(self) -> bool:
+        """Stage the current clipboard image if one exists; return True if staged."""
+        image = self._read_clipboard_pil_image()
         if image is None:
             return False
 
@@ -3146,10 +3182,7 @@ class ChatWindow(QMainWindow):
                 )
             ):
 
-                try:
-                    image = read_clipboard_image()
-                except Exception:
-                    image = None
+                image = self._read_clipboard_pil_image()
 
                 if image is not None:
 

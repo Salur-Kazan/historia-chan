@@ -56,6 +56,8 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 DEFAULT_CTX_SIZE = 8192
 DEFAULT_IDLE_TIMEOUT_MINUTES = 5
+#: ``0`` uses llama-server's own default free-VRAM margin (1024 MiB).
+DEFAULT_VRAM_RESERVE_MB = 0
 
 #: Small grace period for ``immediate`` unload policy so back-to-back callers
 #: (e.g. ``ChatWorker`` finishing and ``MemoryWorker`` starting right after)
@@ -111,6 +113,8 @@ class LlamaServerSettings:
     ctx_size: int = DEFAULT_CTX_SIZE
     #: ``-1`` omits ``-ngl`` (uses llama-server's own default / auto GPU offload).
     gpu_layers: int = -1
+    #: Free VRAM headroom in MiB passed to ``--fit-target`` (``0`` = server default).
+    vram_reserve_mb: int = DEFAULT_VRAM_RESERVE_MB
     extra_args: str = ""
 
     # Lifecycle options
@@ -166,6 +170,12 @@ class LlamaServerSettings:
             port=_safe_int(options.get("llm_server_port", DEFAULT_PORT), DEFAULT_PORT, 1, 65535),
             ctx_size=_safe_int(options.get("llm_ctx_size", DEFAULT_CTX_SIZE), DEFAULT_CTX_SIZE, 0, 1048576),
             gpu_layers=_safe_int(options.get("llm_gpu_layers", -1), -1, -1, 9999),
+            vram_reserve_mb=_safe_int(
+                options.get("llm_vram_reserve_mb", DEFAULT_VRAM_RESERVE_MB),
+                DEFAULT_VRAM_RESERVE_MB,
+                0,
+                131072,
+            ),
             extra_args=str(options.get("llm_extra_args", "")).strip(),
             unload_policy=raw_policy,
             idle_timeout_minutes=_safe_int(
@@ -215,6 +225,7 @@ class LlamaServerSettings:
             self.port,
             self.ctx_size,
             self.gpu_layers,
+            self.vram_reserve_mb,
             self.extra_args,
         )
 
@@ -272,19 +283,38 @@ class LlamaServerSettings:
         if self.gpu_layers >= 0:
             cmd.extend(["-ngl", str(self.gpu_layers)])
 
+        extra_tokens: list[str] = []
         extra = self.extra_args.strip()
         if extra:
-            tokens = shlex.split(extra, posix=(os.name != "nt"))
+            extra_tokens = shlex.split(extra, posix=(os.name != "nt"))
             if os.name == "nt":
                 # On Windows, shlex.split(posix=False) keeps surrounding quotes.
                 cleaned_tokens: list[str] = []
-                for tok in tokens:
+                for tok in extra_tokens:
                     if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
                         tok = tok[1:-1]
                     if tok:
                         cleaned_tokens.append(tok)
-                tokens = cleaned_tokens
-            cmd.extend(tokens)
+                extra_tokens = cleaned_tokens
+
+        if self.vram_reserve_mb > 0:
+            has_fit = any(
+                tok in ("-fit", "--fit") or tok.startswith("--fit=") or tok.startswith("-fit=")
+                for tok in extra_tokens
+            )
+            has_fit_target = any(
+                tok in ("-fitt", "--fit-target")
+                or tok.startswith("--fit-target=")
+                or tok.startswith("-fitt=")
+                for tok in extra_tokens
+            )
+            if not has_fit:
+                cmd.extend(["--fit", "on"])
+            if not has_fit_target:
+                cmd.extend(["--fit-target", str(self.vram_reserve_mb)])
+
+        if extra_tokens:
+            cmd.extend(extra_tokens)
 
         return cmd
 

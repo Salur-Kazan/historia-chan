@@ -18,6 +18,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -39,6 +40,7 @@ from llm.server_manager import (
     DEFAULT_IDLE_TIMEOUT_MINUTES,
     DEFAULT_MODEL_NAME,
     DEFAULT_PORT,
+    DEFAULT_VRAM_RESERVE_MB,
     LlamaServerStatus,
     MODE_EXTERNAL,
     MODE_MANAGED,
@@ -268,6 +270,29 @@ class LlamaOptionsTab(QWidget):
         params_grid.addWidget(self.ctx_spin, 1, 2)
         params_grid.addWidget(self.ngl_spin, 1, 3)
 
+        # Free VRAM Headroom (--fit-target)
+        vram_row = QHBoxLayout()
+        vram_row.setSpacing(10)
+        vram_label = QLabel("Keep Free VRAM (--fit-target):")
+        self.vram_reserve_spin = QDoubleSpinBox()
+        self.vram_reserve_spin.setRange(0.0, 64.0)
+        self.vram_reserve_spin.setSingleStep(0.5)
+        self.vram_reserve_spin.setDecimals(1)
+        self.vram_reserve_spin.setSuffix(" GB")
+        self.vram_reserve_spin.setSpecialValueText("Default (1.0 GB)")
+        self.vram_reserve_spin.setToolTip(
+            "Target free VRAM margin left unused by llama-server (--fit on --fit-target <MiB>).\n"
+            "Example: set 2.0 GB on a 16 GB GPU so your desktop, browser, games, and 3D avatar\n"
+            "always have at least 2 GB of VRAM headroom. Keep GPU Layers on 'Auto (Default)'."
+        )
+        vram_row.addWidget(vram_label)
+        vram_row.addWidget(self.vram_reserve_spin)
+        vram_row.addStretch(1)
+
+        self.vram_reserve_hint = QLabel("")
+        self.vram_reserve_hint.setObjectName("llamaHintLabel")
+        self.vram_reserve_hint.setWordWrap(True)
+
         # Extra CLI args
         extra_label = QLabel("Extra llama-server CLI Arguments (optional)")
         self.extra_args_edit = QLineEdit()
@@ -332,6 +357,8 @@ class LlamaOptionsTab(QWidget):
         mgd_layout.addLayout(mmproj_row)
         mgd_layout.addWidget(mmproj_hint)
         mgd_layout.addLayout(params_grid)
+        mgd_layout.addLayout(vram_row)
+        mgd_layout.addWidget(self.vram_reserve_hint)
         mgd_layout.addWidget(extra_label)
         mgd_layout.addWidget(self.extra_args_edit)
         mgd_layout.addWidget(lifecycle_title)
@@ -462,6 +489,14 @@ class LlamaOptionsTab(QWidget):
             except (TypeError, ValueError):
                 self.ngl_spin.setValue(-1)
 
+            try:
+                reserve_mb = max(
+                    0, int(options.get("llm_vram_reserve_mb", DEFAULT_VRAM_RESERVE_MB))
+                )
+            except (TypeError, ValueError):
+                reserve_mb = DEFAULT_VRAM_RESERVE_MB
+            self.vram_reserve_spin.setValue(round(reserve_mb / 1024.0, 1))
+
             self.extra_args_edit.setText(
                 str(options.get("llm_extra_args", ""))
             )
@@ -495,6 +530,7 @@ class LlamaOptionsTab(QWidget):
         self.port_spin.valueChanged.connect(self._on_any_change)
         self.ctx_spin.valueChanged.connect(self._on_any_change)
         self.ngl_spin.valueChanged.connect(self._on_any_change)
+        self.vram_reserve_spin.valueChanged.connect(self._on_any_change)
         self.extra_args_edit.editingFinished.connect(self._on_any_change)
         self.policy_combo.currentIndexChanged.connect(self._on_any_change)
         self.idle_minutes_spin.valueChanged.connect(self._on_any_change)
@@ -512,6 +548,7 @@ class LlamaOptionsTab(QWidget):
             "llm_server_port": int(self.port_spin.value()),
             "llm_ctx_size": int(self.ctx_spin.value()),
             "llm_gpu_layers": int(self.ngl_spin.value()),
+            "llm_vram_reserve_mb": int(round(self.vram_reserve_spin.value() * 1024)),
             "llm_extra_args": self.extra_args_edit.text().strip(),
             "llm_unload_policy": str(self.policy_combo.currentData() or POLICY_IDLE),
             "llm_idle_timeout_minutes": int(self.idle_minutes_spin.value()),
@@ -531,6 +568,29 @@ class LlamaOptionsTab(QWidget):
         self.start_btn.setVisible(is_managed)
         self.unload_btn.setVisible(is_managed)
         self.restart_btn.setVisible(is_managed)
+        self._update_vram_reserve_hint()
+
+    def _update_vram_reserve_hint(self) -> None:
+        reserve_mb = int(round(self.vram_reserve_spin.value() * 1024))
+        ngl = int(self.ngl_spin.value())
+        if reserve_mb <= 0:
+            self.vram_reserve_hint.setText(
+                "Uses llama-server's default 1.0 GB VRAM margin. Increase this "
+                "(e.g. 2.0 GB) to always keep free VRAM for your desktop, games, "
+                "and 3D avatar so VRAM never maxes out."
+            )
+        elif ngl >= 0:
+            self.vram_reserve_hint.setText(
+                f"Will pass --fit on --fit-target {reserve_mb} (~{self.vram_reserve_spin.value():.1f} GB free). "
+                "Tip: set GPU Layers (-ngl) to 'Auto (Default)' so llama-server can "
+                "automatically offload excess layers to RAM to keep that VRAM free."
+            )
+        else:
+            self.vram_reserve_hint.setText(
+                f"Will pass --fit on --fit-target {reserve_mb} — leaves at least "
+                f"{self.vram_reserve_spin.value():.1f} GB ({reserve_mb} MiB) of VRAM free "
+                "by offloading overflow layers to system RAM automatically."
+            )
 
     def _on_any_change(self, *_args) -> None:
         if self._loading:

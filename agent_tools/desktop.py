@@ -130,6 +130,118 @@ _last_pointer_pos: tuple[int, int] | None = None
 _last_pointer_time: float = 0.0
 _LAST_MARKER_TTL_SECONDS = 25.0
 
+#: Thread-safe registry of Historia's own on-screen UI rectangles
+#: ``{key: (x1, y1, x2, y2)}`` in screen pixels, excluded from both OCR and
+#: screenshots sent to the LLM so Historia never clicks her own Mini Panel,
+#: Edge Dock, or foreground Chat Window.
+_excluded_rects_lock = threading.Lock()
+_excluded_rects: dict[str, tuple[int, int, int, int]] = {}
+_EXCLUDED_RECT_PADDING_PX = 8
+
+
+def set_excluded_rect(
+    key: str,
+    rect: tuple[int, int, int, int] | None,
+) -> None:
+    """Register or clear a screen-pixel rectangle ``(x1, y1, x2, y2)`` for one
+    of Historia's own UI panels so it is masked out of screenshots and OCR."""
+    k = str(key or "").strip()
+    if not k:
+        return
+    with _excluded_rects_lock:
+        if rect is None:
+            _excluded_rects.pop(k, None)
+            return
+        x1, y1, x2, y2 = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        if x2 <= x1 or y2 <= y1:
+            _excluded_rects.pop(k, None)
+            return
+        _excluded_rects[k] = (x1, y1, x2, y2)
+
+
+def get_excluded_rects() -> list[tuple[int, int, int, int]]:
+    """Return active excluded panel rectangles in screen pixels.
+
+    Authoritative compositor rects (``kwin_<panel>``) automatically supersede
+    Qt fallback rects (``qt_<panel>``) for the same panel.
+    """
+    with _excluded_rects_lock:
+        snapshot = dict(_excluded_rects)
+
+    kwin_panels = {
+        key[len("kwin_"):]
+        for key in snapshot
+        if key.startswith("kwin_")
+    }
+    rects: list[tuple[int, int, int, int]] = []
+    for key, rect in snapshot.items():
+        if key.startswith("qt_") and key[len("qt_"):] in kwin_panels:
+            continue
+        rects.append(rect)
+    return rects
+
+
+def _mask_excluded_regions(
+    full_img: Image.Image,
+    *,
+    add_label: bool = False,
+) -> Image.Image:
+    """Mask Historia's own visible panels out of ``full_img``.
+
+    * With ``add_label=False`` (used before OCR), masked areas are solid dark
+      fill with zero text so RapidOCR cannot read status text like
+      ``Clicking "Victoria 3"...`` from Historia's Mini Panel.
+    * With ``add_label=True`` (used for screenshots shown to the LLM), draws a
+      subtle border and small ``Historia UI (excluded)`` label so the model
+      understands why that area is blanked out.
+    """
+    rects = get_excluded_rects()
+    if not rects:
+        return full_img
+
+    w, h = full_img.size
+    masked = full_img.copy()
+    draw = ImageDraw.Draw(masked)
+    pad = _EXCLUDED_RECT_PADDING_PX
+    label_font = _load_overlay_font(12) if add_label else None
+
+    for rx1, ry1, rx2, ry2 in rects:
+        x1 = max(0, rx1 - pad)
+        y1 = max(0, ry1 - pad)
+        x2 = min(w - 1, rx2 + pad)
+        y2 = min(h - 1, ry2 + pad)
+        if x2 <= x1 + 4 or y2 <= y1 + 4:
+            continue
+        draw.rectangle([x1, y1, x2, y2], fill=(18, 20, 26))
+        if add_label:
+            draw.rectangle([x1, y1, x2, y2], outline=(62, 72, 88), width=2)
+            if (x2 - x1) >= 130 and (y2 - y1) >= 28 and label_font is not None:
+                draw.text(
+                    (x1 + 8, y1 + 6),
+                    "Historia UI (excluded)",
+                    font=label_font,
+                    fill=(120, 134, 152),
+                )
+    return masked
+
+
+def _point_in_excluded_rect(
+    nx: int,
+    ny: int,
+    screen_w: int,
+    screen_h: int,
+) -> bool:
+    """Return True if normalized ``(nx, ny)`` lands inside an excluded panel."""
+    rects = get_excluded_rects()
+    if not rects or screen_w <= 0 or screen_h <= 0:
+        return False
+    px = (max(0, min(1000, nx)) / 1000.0) * screen_w
+    py = (max(0, min(1000, ny)) / 1000.0) * screen_h
+    for rx1, ry1, rx2, ry2 in rects:
+        if rx1 <= px <= rx2 and ry1 <= py <= ry2:
+            return True
+    return False
+
 
 def _record_pointer_pos(x: int, y: int) -> None:
     global _last_pointer_pos, _last_pointer_time
@@ -884,6 +996,25 @@ def _ocr_image_to_norm(
     return items
 
 
+#: Live status prefixes emitted by Historia's own UI strip; skipped when
+#: matching ``target_text`` as a belt-and-suspenders guard on compositors that
+#: do not expose panel geometry.
+_OWN_STATUS_PREFIXES: tuple[str, ...] = (
+    "clicking ",
+    "double-clicking ",
+    "right-clicking ",
+    "middle-clicking ",
+    "typing ",
+    "finding ",
+    "zooming ",
+    "moving mouse ",
+    "scrolling ",
+    "pressing ",
+    "dragging mouse ",
+    "historia ui",
+)
+
+
 def _find_text_matches(
     ocr_items: list[dict],
     query: str,
@@ -894,10 +1025,13 @@ def _find_text_matches(
     if not q or not ocr_items:
         return []
     q_tokens = [tok for tok in q.replace(":", " ").replace("-", " ").split() if tok]
+    query_is_status = any(q.startswith(p) for p in _OWN_STATUS_PREFIXES)
 
     scored: list[tuple[tuple, dict]] = []
     for item in ocr_items:
         t = item["text"].lower()
+        if not query_is_status and any(t.startswith(p) for p in _OWN_STATUS_PREFIXES):
+            continue
         rank: int | None = None
         if t == q:
             rank = 0
@@ -1667,7 +1801,7 @@ def _resolve_target_text_coords(
             "cannot be resolved; pass explicit x and y coordinates instead."
         )
 
-    full_img = capture_full_screen()
+    full_img = _mask_excluded_regions(capture_full_screen(), add_label=False)
     ocr_items = _ocr_image_to_norm(full_img, (0, 0, 1000, 1000))
     near_xy: tuple[int, int] | None = None
     if hint_x is not None and hint_y is not None:
@@ -1702,17 +1836,20 @@ def _build_post_action_preview(
         return summary_text
 
     try:
-        full_img = capture_full_screen()
+        raw_full = capture_full_screen()
+        ocr_full = _mask_excluded_regions(raw_full, add_label=False)
+        vis_full = _mask_excluded_regions(raw_full, add_label=True)
         region_norm = _make_centered_region(cx, cy, POST_CLICK_PREVIEW_SPAN)
-        payload, _, clean_crop = _render_region_image(
-            full_img,
+        payload, _, _ = _render_region_image(
+            vis_full,
             region_norm=region_norm,
             show_grid=True,
             last_pointer=(cx, cy),
             max_side=POST_CLICK_PREVIEW_MAX_SIDE,
             min_upscale_long_side=820,
         )
-        nearby_ocr = _ocr_image_to_norm(clean_crop, region_norm)
+        clean_ocr_crop = _crop_region(ocr_full, region_norm)
+        nearby_ocr = _ocr_image_to_norm(clean_ocr_crop, region_norm)
         nearby_summary = _format_ocr_summary(nearby_ocr, max_items=25, max_chars=900)
     except Exception as exc:
         logger.debug("Post-action verification preview skipped: %s", exc)
@@ -1788,13 +1925,18 @@ def desktop_view(
         region_norm = (x1, y1, x2, y2)
 
     try:
-        full_img = capture_full_screen()
+        raw_full = capture_full_screen()
     except Exception as exc:
         logger.warning("[desktop_view] capture failed: %s", exc)
         return f"Error: failed to capture screenshot: {exc}"
 
-    # Run fast CPU OCR on the clean cropped image BEFORE drawing grid lines
-    clean_crop = _crop_region(full_img, region_norm)
+    # Mask Historia's own UI panels (Mini Panel, Edge Dock, foreground Chat)
+    # BEFORE running OCR and rendering so her status text / chat never confuses her.
+    ocr_full = _mask_excluded_regions(raw_full, add_label=False)
+    vis_full = _mask_excluded_regions(raw_full, add_label=True)
+
+    # Run fast CPU OCR on the clean masked crop BEFORE drawing grid lines
+    clean_crop = _crop_region(ocr_full, region_norm)
     ocr_items = _ocr_image_to_norm(clean_crop, region_norm)
 
     query = str(find_text or "").strip()
@@ -1802,7 +1944,7 @@ def desktop_view(
 
     last_pos = _recent_pointer_pos()
     payload, (orig_w, orig_h), _ = _render_region_image(
-        full_img,
+        vis_full,
         region_norm=region_norm,
         show_grid=bool(grid),
         last_pointer=last_pos,
@@ -1900,6 +2042,17 @@ def desktop_input(
                 if x is None or y is None:
                     return f"Error: action '{act}' requires target_text or both x and y (0-1000)."
                 cx, cy = _clamp_coord(x, "x"), _clamp_coord(y, "y")
+                if get_excluded_rects():
+                    try:
+                        sw, sh = capture_full_screen().size
+                        if _point_in_excluded_rect(cx, cy, sw, sh):
+                            return (
+                                f"Skipped {act}: ({cx}, {cy}) is inside Historia's own "
+                                "UI panel (excluded). Target the application outside "
+                                "the excluded panel area, or use target_text."
+                            )
+                    except Exception:
+                        pass
 
             button = "left"
             clicks = 1

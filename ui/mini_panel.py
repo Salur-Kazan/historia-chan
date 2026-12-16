@@ -738,11 +738,40 @@ class EdgeDockWidget(QWidget):
         self.update()
         QTimer.singleShot(0, self._on_post_show)
 
+    def _sync_excluded_rect(self) -> None:
+        try:
+            from agent_tools import desktop
+
+            if not self.isVisible():
+                desktop.set_excluded_rect("qt_edge", None)
+                desktop.set_excluded_rect("kwin_edge", None)
+                return
+            if not _is_wayland_platform():
+                g = self.frameGeometry()
+                desktop.set_excluded_rect("qt_edge", (g.left(), g.top(), g.right() + 1, g.bottom() + 1))
+        except Exception:
+            pass
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._sync_excluded_rect()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_excluded_rect()
+
     def hideEvent(self, event) -> None:
         self._hover_open_timer.stop()
         self._hover_close_timer.stop()
         self.handle._hovered = False
         super().hideEvent(event)
+        try:
+            from agent_tools import desktop
+
+            desktop.set_excluded_rect("qt_edge", None)
+            desktop.set_excluded_rect("kwin_edge", None)
+        except Exception:
+            pass
 
     def _on_post_show(self) -> None:
         if not self.isVisible():
@@ -750,6 +779,7 @@ class EdgeDockWidget(QWidget):
         self._update_mask()
         if self._linux_helper is not None:
             self._linux_helper.on_panel_shown(self, self._window_pos())
+        self._sync_excluded_rect()
 
     def leaveEvent(self, event) -> None:
         self._hover_open_timer.stop()
@@ -1636,11 +1666,51 @@ class MiniFloatingWidget(QWidget):
         super().showEvent(event)
         QTimer.singleShot(0, self._on_post_show)
 
+    def _sync_excluded_rect(self) -> None:
+        try:
+            from agent_tools import desktop
+
+            if not self.isVisible():
+                desktop.set_excluded_rect("qt_mini", None)
+                desktop.set_excluded_rect("kwin_mini", None)
+                return
+            if not _is_wayland_platform():
+                g = self.frameGeometry()
+                desktop.set_excluded_rect("qt_mini", (g.left(), g.top(), g.right() + 1, g.bottom() + 1))
+            elif self._last_target_pos is not None:
+                # Fallback rect on Wayland until KWin reports exact live geometry
+                p = self._last_target_pos
+                desktop.set_excluded_rect(
+                    "qt_mini",
+                    (p.x(), p.y(), p.x() + self.width(), p.y() + self.height()),
+                )
+        except Exception:
+            pass
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._sync_excluded_rect()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_excluded_rect()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        try:
+            from agent_tools import desktop
+
+            desktop.set_excluded_rect("qt_mini", None)
+            desktop.set_excluded_rect("kwin_mini", None)
+        except Exception:
+            pass
+
     def _on_post_show(self) -> None:
         if not self.isVisible():
             return
         if self._linux_helper is not None:
             self._linux_helper.on_panel_shown(self, self._last_target_pos)
+        self._sync_excluded_rect()
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._drag_offset is not None:

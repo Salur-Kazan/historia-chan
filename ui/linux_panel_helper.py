@@ -43,13 +43,16 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QObject, QPoint, Qt, Slot
 from PySide6.QtGui import QGuiApplication
 
 logger = logging.getLogger(__name__)
 
 EDGE_DOCK_WINDOW_TITLE = "Historia-chan Edge Dock"
 MINI_FLOATING_WINDOW_TITLE = "Historia-chan Mini Panel"
+MAIN_WINDOW_TITLE = "Historia-chan"
+_DBUS_GEOM_PATH = "/PanelGeom"
+_DBUS_GEOM_IFACE = "org.historiachan.PanelGeom"
 
 
 # ============================================================
@@ -274,22 +277,30 @@ def build_kwin_panel_script(
     pid: int,
     edge_title: str = EDGE_DOCK_WINDOW_TITLE,
     mini_title: str = MINI_FLOATING_WINDOW_TITLE,
+    main_title: str = MAIN_WINDOW_TITLE,
     edge_handle_width: int = 34,
     dock_gap: int = 16,
     primary_screen_name: str = "",
+    dbus_service: str = "",
 ) -> str:
     """Generate a PID-scoped KWin 6 (with KWin 5 fallback) JS script.
 
     Only touches windows whose ``pid`` matches this Historia-chan process and
-    whose ``caption`` matches the edge dock or mini floating bar title.
+    whose ``caption`` matches the edge dock, mini floating bar, or main window
+    title. Also reports live window rectangles back over session D-Bus so
+    Historia's desktop vision/OCR tools can exclude her own panels.
     """
     cfg = {
         "pid": int(pid),
         "edgeTitle": str(edge_title),
         "miniTitle": str(mini_title),
+        "mainTitle": str(main_title),
         "edgeHandleWidth": int(edge_handle_width),
         "dockGap": int(dock_gap),
         "primaryScreenName": str(primary_screen_name or ""),
+        "dbusService": str(dbus_service or ""),
+        "dbusPath": _DBUS_GEOM_PATH,
+        "dbusIface": _DBUS_GEOM_IFACE,
     }
     cfg_json = json.dumps(cfg)
 
@@ -304,6 +315,36 @@ def build_kwin_panel_script(
     let miniOutputName = "";
     let miniSavedCenterX = null;
     let miniSavedBottomY = null;
+
+    function reportRect(key, g) {{
+        if (!CFG.dbusService || typeof callDBus !== "function") {{
+            return;
+        }}
+        try {{
+            if (g && g.width > 0 && g.height > 0) {{
+                callDBus(
+                    CFG.dbusService,
+                    CFG.dbusPath,
+                    CFG.dbusIface,
+                    "reportRect",
+                    String(key),
+                    Math.round(g.x),
+                    Math.round(g.y),
+                    Math.round(g.width),
+                    Math.round(g.height)
+                );
+            }} else {{
+                callDBus(
+                    CFG.dbusService,
+                    CFG.dbusPath,
+                    CFG.dbusIface,
+                    "reportRect",
+                    String(key),
+                    0, 0, 0, 0
+                );
+            }}
+        }} catch (e) {{}}
+    }}
 
     function getWindows() {{
         try {{
@@ -471,9 +512,11 @@ def build_kwin_panel_script(
             const left = Math.round(area.x + area.width - g.width);
 
             if (Math.abs(g.x - left) <= 2 && Math.abs(g.y - top) <= 2) {{
+                reportRect("edge", g);
                 return;
             }}
             if (snapAttempts >= 6) {{
+                reportRect("edge", g);
                 return;
             }}
 
@@ -485,10 +528,18 @@ def build_kwin_panel_script(
             }} finally {{
                 applying = false;
             }}
+            reportRect("edge", getGeom(w) || {{ x: left, y: top, width: g.width, height: g.height }});
         }}
 
         applyOverlayFlags(w);
         placeEdgeDock();
+
+        connectSignal(w.closed, function () {{
+            reportRect("edge", null);
+        }});
+        connectSignal(w.minimizedChanged, function () {{
+            reportRect("edge", w.minimized ? null : getGeom(w));
+        }});
 
         connectSignal(w.interactiveMoveResizeStarted || w.clientStartUserMovedResized, function () {{
             dragging = true;
@@ -598,9 +649,11 @@ def build_kwin_panel_script(
             placedThisWindow = true;
 
             if (Math.abs(g.x - targetX) <= 2 && Math.abs(g.y - targetY) <= 2) {{
+                reportRect("mini", g);
                 return;
             }}
             if (snapAttempts >= 6) {{
+                reportRect("mini", g);
                 return;
             }}
 
@@ -612,10 +665,18 @@ def build_kwin_panel_script(
             }} finally {{
                 applying = false;
             }}
+            reportRect("mini", getGeom(w) || {{ x: targetX, y: targetY, width: g.width, height: g.height }});
         }}
 
         applyOverlayFlags(w);
         placeMiniPanel(false);
+
+        connectSignal(w.closed, function () {{
+            reportRect("mini", null);
+        }});
+        connectSignal(w.minimizedChanged, function () {{
+            reportRect("mini", w.minimized ? null : getGeom(w));
+        }});
 
         connectSignal(w.interactiveMoveResizeStarted || w.clientStartUserMovedResized, function () {{
             dragging = true;
@@ -637,6 +698,7 @@ def build_kwin_panel_script(
                 miniSavedCenterX = g.x + g.width / 2.0;
                 miniSavedBottomY = g.y + g.height;
                 placedThisWindow = true;
+                reportRect("mini", g);
             }}
         }});
 
@@ -656,6 +718,29 @@ def build_kwin_panel_script(
         }});
     }}
 
+    function attachMainWindow(w) {{
+        if (!w || w.deleted || w._historiaMainAttached) {{
+            return;
+        }}
+        w._historiaMainAttached = true;
+
+        function syncMain() {{
+            if (!w || w.deleted || w.minimized || !w.active) {{
+                reportRect("main", null);
+                return;
+            }}
+            reportRect("main", getGeom(w));
+        }}
+
+        syncMain();
+        connectSignal(w.activeChanged, syncMain);
+        connectSignal(w.minimizedChanged, syncMain);
+        connectSignal(w.frameGeometryChanged || w.geometryChanged, syncMain);
+        connectSignal(w.closed, function () {{
+            reportRect("main", null);
+        }});
+    }}
+
     function inspectWindow(w) {{
         if (!isOurProcess(w)) {{
             return;
@@ -665,6 +750,8 @@ def build_kwin_panel_script(
             attachEdgeDock(w);
         }} else if (title === CFG.miniTitle) {{
             attachMiniPanel(w);
+        }} else if (title === CFG.mainTitle) {{
+            attachMainWindow(w);
         }}
     }}
 
@@ -691,6 +778,20 @@ def build_kwin_panel_script(
 """
 
 
+class _KWinRectReceiver(QObject):
+    """Receives live window rectangles from KWin over session D-Bus."""
+
+    @Slot(str, int, int, int, int)
+    def reportRect(self, key: str, x: int, y: int, width: int, height: int) -> None:
+        try:
+            from agent_tools import desktop
+
+            rect = (x, y, x + width, y + height) if (width > 0 and height > 0) else None
+            desktop.set_excluded_rect(f"kwin_{key}", rect)
+        except Exception:
+            logger.debug("Failed to record KWin panel rect for %r", key, exc_info=True)
+
+
 class KWinWaylandPanelManager:
     """Manages the persistent PID-scoped KWin script over session D-Bus."""
 
@@ -702,6 +803,8 @@ class KWinWaylandPanelManager:
     ) -> None:
         self._pid = os.getpid()
         self._plugin_name = f"historia_mini_panel_{self._pid}"
+        self._dbus_service = f"org.historiachan.PanelGeom{self._pid}"
+        self._rect_receiver: _KWinRectReceiver | None = None
         self._edge_handle_width = edge_handle_width
         self._dock_gap = dock_gap
         self._script_path: Path | None = None
@@ -741,11 +844,26 @@ class KWinWaylandPanelManager:
         except Exception:
             primary_name = ""
 
+        dbus_service = ""
+        try:
+            if self._rect_receiver is None:
+                self._rect_receiver = _KWinRectReceiver()
+            if bus.registerService(self._dbus_service) and bus.registerObject(
+                _DBUS_GEOM_PATH,
+                _DBUS_GEOM_IFACE,
+                self._rect_receiver,
+                QDBusConnection.RegisterOption.ExportAllSlots,
+            ):
+                dbus_service = self._dbus_service
+        except Exception:
+            logger.debug("Could not register D-Bus panel rect receiver", exc_info=True)
+
         script_src = build_kwin_panel_script(
             pid=self._pid,
             edge_handle_width=self._edge_handle_width,
             dock_gap=self._dock_gap,
             primary_screen_name=primary_name,
+            dbus_service=dbus_service,
         )
 
         script_path = Path(tempfile.gettempdir()) / f"{self._plugin_name}.js"
@@ -843,6 +961,24 @@ class KWinWaylandPanelManager:
                         scripting.call("unloadScript", self._plugin_name)
             except Exception:
                 logger.debug("KWin script unload failed during shutdown", exc_info=True)
+
+        try:
+            from PySide6.QtDBus import QDBusConnection
+
+            bus = QDBusConnection.sessionBus()
+            if bus.isConnected():
+                bus.unregisterObject(_DBUS_GEOM_PATH)
+                bus.unregisterService(self._dbus_service)
+        except Exception:
+            pass
+
+        try:
+            from agent_tools import desktop
+
+            for key in ("kwin_edge", "kwin_mini", "kwin_main"):
+                desktop.set_excluded_rect(key, None)
+        except Exception:
+            pass
 
         self._cleanup_file()
 

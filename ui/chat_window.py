@@ -5496,6 +5496,45 @@ class ChatWindow(QMainWindow):
     # RESIZE
     # ========================================================
 
+    def _sync_main_excluded_rect(self) -> None:
+        """Keep Historia's Main Window excluded from desktop OCR/vision ONLY
+        while it is the active foreground window (never when behind another app)."""
+        try:
+            from agent_tools import desktop
+            from ui.linux_panel_helper import is_wayland_platform
+
+            if is_wayland_platform():
+                return
+            if self.isVisible() and self.isActiveWindow() and not self.isMinimized():
+                g = self.frameGeometry()
+                desktop.set_excluded_rect(
+                    "qt_main",
+                    (g.left(), g.top(), g.right() + 1, g.bottom() + 1),
+                )
+            else:
+                desktop.set_excluded_rect("qt_main", None)
+        except Exception:
+            pass
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._sync_main_excluded_rect()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        try:
+            from agent_tools import desktop
+
+            desktop.set_excluded_rect("qt_main", None)
+            desktop.set_excluded_rect("kwin_main", None)
+        except Exception:
+            pass
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange:
+            self._sync_main_excluded_rect()
+
     def resizeEvent(
         self,
         event,
@@ -5504,6 +5543,7 @@ class ChatWindow(QMainWindow):
         super().resizeEvent(
             event
         )
+        self._sync_main_excluded_rect()
 
         if (
             self._instructions_anim.state()

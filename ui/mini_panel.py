@@ -796,6 +796,7 @@ class MiniFloatingWidget(QWidget):
     """Movable frameless translucent bar for Write/Speak + optional 3D VRM."""
 
     send_text_requested = Signal(str)
+    stop_requested = Signal()
     paste_image_requested = Signal()
     attach_clipboard_requested = Signal()
     clear_staged_image_requested = Signal()
@@ -1400,6 +1401,14 @@ class MiniFloatingWidget(QWidget):
             self.reply_frame.show()
             self._apply_compact_size(preserve_bottom=True)
 
+    def update_reply_status(self, status: str) -> None:
+        if not self._show_reply_strip:
+            return
+        self.reply_status.setText(status)
+        if self.reply_frame.isHidden():
+            self.reply_frame.show()
+            self._apply_compact_size(preserve_bottom=True)
+
     def append_reply_token(self, token: str) -> None:
         if not self._show_reply_strip:
             return
@@ -1446,7 +1455,14 @@ class MiniFloatingWidget(QWidget):
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
-        self.send_btn.setEnabled(not self._busy)
+        if self._busy:
+            self.send_btn.setText("Stop")
+            self.send_btn.setToolTip("Stop current task (Ctrl+Alt+Esc)")
+            self.send_btn.setEnabled(True)
+        else:
+            self.send_btn.setText("Send")
+            self.send_btn.setToolTip("")
+            self.send_btn.setEnabled(True)
         self.shot_btn.setEnabled(not self._busy)
         if self._ptt_state == "idle":
             self.ptt_btn.setEnabled(not self._busy)
@@ -1530,6 +1546,9 @@ class MiniFloatingWidget(QWidget):
     # --- input handling -------------------------------------
 
     def _on_send_clicked(self) -> None:
+        if self._busy:
+            self.stop_requested.emit()
+            return
         text = self.text_input.toPlainText().strip()
         self.text_input.clear()
         self.send_text_requested.emit(text)
@@ -1702,6 +1721,7 @@ class MiniPanelController(QObject):
 
         self.floating = MiniFloatingWidget(linux_helper=self._linux_helper)
         self.floating.send_text_requested.connect(self._on_mini_send_text)
+        self.floating.stop_requested.connect(self.main_window.abort_current_turn)
         self.floating.paste_image_requested.connect(self._on_mini_paste_image)
         self.floating.attach_clipboard_requested.connect(
             self._on_mini_attach_clipboard
@@ -1962,6 +1982,10 @@ class MiniPanelController(QObject):
     def on_reply_started(self, status: str = "Thinking...") -> None:
         if self.floating.isVisible():
             self.floating.start_reply_stream(status=status)
+
+    def on_status_update(self, status: str) -> None:
+        if self.floating.isVisible():
+            self.floating.update_reply_status(status)
 
     def on_reply_token(self, token: str) -> None:
         if self.floating.isVisible():

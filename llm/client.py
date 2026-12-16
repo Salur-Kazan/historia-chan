@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Iterator
@@ -465,6 +466,7 @@ class LlamaCppClient:
         messages: list[dict],
         tools: list[dict] | None = None,
         extra_guideline: str | None = None,
+        abort_event: threading.Event | None = None,
     ) -> Iterator[tuple[str, object]]:
         """Stream a chat-completion request that may also emit tool calls.
 
@@ -559,9 +561,23 @@ class LlamaCppClient:
             return "".join(out)
 
         with self.lease("chat_with_tools_stream"):
+            if abort_event is not None and abort_event.is_set():
+                yield (
+                    "done",
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": None,
+                        "finish_reason": "aborted",
+                    },
+                )
+                return
             response = self._post(payload, stream=True)
             try:
                 for line in response.iter_lines(decode_unicode=True):
+                    if abort_event is not None and abort_event.is_set():
+                        finish_reason = "aborted"
+                        break
                     if not line or not line.startswith("data:"):
                         continue
                     data_str = line[len("data:"):].strip()

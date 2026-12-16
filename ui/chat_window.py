@@ -113,6 +113,7 @@ from vision.vision import (
     prepare_image,
 )
 from vision.bridge import ScreenshotWatcherBridge
+from tools.global_hotkey import GlobalHotkeyBridge
 from tools.input_read import grab_full_screen, read_clipboard_image
 
 from gaming.minecraft import prompt as minecraft_prompt
@@ -153,7 +154,9 @@ class _LlamaServerQtBridge(QObject):
 class ChatWorker(QThread):
 
     token_received = Signal(str)
+    status_changed = Signal(str)
     finished_with_reply = Signal(str)
+    cancelled = Signal(str)
     failed = Signal(str)
 
     def __init__(
@@ -165,21 +168,39 @@ class ChatWorker(QThread):
         super().__init__()
 
         self.agent = agent
-        self.history = history 
+        self.history = history
+        self._abort_event = threading.Event()
+
+    def abort(self) -> None:
+        self._abort_event.set()
+        if hasattr(self.agent, "request_abort"):
+            self.agent.request_abort()
 
     def run(self) -> None:
 
         reply = ""
 
         try:
-            for token in self.agent.ask_stream(self.history):
+            for token in self.agent.ask_stream(
+                self.history,
+                abort_event=self._abort_event,
+                on_status=self.status_changed.emit,
+            ):
+                if self._abort_event.is_set():
+                    break
                 reply += token
                 self.token_received.emit(token)
 
-            self.finished_with_reply.emit(reply.strip())
+            if self._abort_event.is_set():
+                self.cancelled.emit(reply.strip())
+            else:
+                self.finished_with_reply.emit(reply.strip())
 
         except Exception as exc:
-            self.failed.emit(str(exc))
+            if self._abort_event.is_set():
+                self.cancelled.emit(reply.strip())
+            else:
+                self.failed.emit(str(exc))
 
 
 # ============================================================
@@ -498,6 +519,12 @@ class ChatWindow(QMainWindow):
         self.messages: list[ChatMessage] = []
 
         self.worker: ChatWorker | None = None
+
+        # Global emergency kill-switch to abort desktop automation / agent turns
+        # even when another application (e.g. Steam or a browser) has focus.
+        self._abort_hotkey_bridge = GlobalHotkeyBridge(self)
+        self._abort_hotkey_bridge.triggered.connect(self.abort_current_turn)
+        self._abort_hotkey_bridge.set_hotkey("<ctrl>+<alt>+<esc>", enabled=True)
 
         # --- Minecraft (mindcraft-ce bridge) -------------------------
         # Desktop only: the Android UI never imports gaming/, and nothing
@@ -870,6 +897,32 @@ class ChatWindow(QMainWindow):
         preview_layout.addWidget(self.image_preview_remove_button)
 
         chat_layout.addWidget(self.image_preview_frame)
+
+        # --- Compact live agent status strip (shown only while a turn runs) ---
+        self.agent_status_bar = QWidget()
+        self.agent_status_bar.setObjectName("agentStatusBar")
+        self.agent_status_bar.hide()
+
+        status_bar_layout = QHBoxLayout(self.agent_status_bar)
+        status_bar_layout.setContentsMargins(10, 5, 8, 5)
+        status_bar_layout.setSpacing(8)
+
+        self.agent_status_dot = QLabel("\u25cf")
+        self.agent_status_dot.setObjectName("agentStatusDot")
+
+        self.agent_status_label = QLabel("Thinking...")
+        self.agent_status_label.setObjectName("agentStatusLabel")
+
+        self.agent_stop_button = QPushButton("Stop (Ctrl+Alt+Esc)")
+        self.agent_stop_button.setObjectName("agentStopButton")
+        self.agent_stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.agent_stop_button.clicked.connect(self.abort_current_turn)
+
+        status_bar_layout.addWidget(self.agent_status_dot)
+        status_bar_layout.addWidget(self.agent_status_label, 1)
+        status_bar_layout.addWidget(self.agent_stop_button)
+
+        chat_layout.addWidget(self.agent_status_bar)
 
         input_row = QHBoxLayout()
 
@@ -2393,6 +2446,37 @@ class ChatWindow(QMainWindow):
                 font-size: 11px;
             }
 
+            /* LIVE AGENT TOOL STATUS BAR */
+            QWidget#agentStatusBar {
+                background: #171c24;
+                border: 1px solid #2c434a;
+                border-radius: 8px;
+            }
+            QLabel#agentStatusDot {
+                background: transparent;
+                color: #7df5e6;
+                font-size: 11px;
+            }
+            QLabel#agentStatusLabel {
+                background: transparent;
+                color: #cfe9e6;
+                font-size: 12px;
+            }
+            QPushButton#agentStopButton {
+                background: #3a1f26;
+                color: #ffd6dc;
+                border: 1px solid #7c3b48;
+                border-radius: 6px;
+                padding: 3px 10px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton#agentStopButton:hover {
+                background: #522631;
+                border-color: #ff8d9e;
+                color: #ffffff;
+            }
+
             /* VISION OPTIONS TAB HINTS */
             QLabel#visionOptionHint {
                 background: transparent;
@@ -3400,6 +3484,10 @@ class ChatWindow(QMainWindow):
         self,
     ) -> None:
 
+        if self.worker is not None and self.worker.isRunning():
+            self.abort_current_turn()
+            return
+
         text = (
             self.hud_input
             .toPlainText()
@@ -4175,13 +4263,18 @@ class ChatWindow(QMainWindow):
             True
         )
 
+        self.send_button.setText("Send")
         self.send_button.setEnabled(
             True
         )
 
+        self.hud_send_button.setText("Send")
         self.hud_send_button.setEnabled(
             True
         )
+
+        if getattr(self, "agent_status_bar", None) is not None:
+            self.agent_status_bar.hide()
 
         self.screenshot_button.setEnabled(
             True
@@ -4533,6 +4626,10 @@ class ChatWindow(QMainWindow):
 
     def send_message(self) -> None:
 
+        if self.worker is not None and self.worker.isRunning():
+            self.abort_current_turn()
+            return
+
         text = self.input_box.toPlainText().strip()
         staged_image = self._staged_image
 
@@ -4591,8 +4688,10 @@ class ChatWindow(QMainWindow):
             "</span> "
         )
 
-        self.send_button.setEnabled(False)
-        self.hud_send_button.setEnabled(False)
+        self.send_button.setText("Stop")
+        self.send_button.setEnabled(True)
+        self.hud_send_button.setText("Stop")
+        self.hud_send_button.setEnabled(True)
         self.voice_button.setEnabled(False)
         self.hud_voice_button.setEnabled(False)
         self.screenshot_button.setEnabled(False)
@@ -4743,11 +4842,70 @@ class ChatWindow(QMainWindow):
         )
 
         self.worker.token_received.connect(self.handle_token)
+        self.worker.status_changed.connect(self.handle_agent_status)
         self.worker.finished_with_reply.connect(self.handle_reply)
+        self.worker.cancelled.connect(self.handle_cancelled)
         self.worker.failed.connect(self.handle_error)
         self.worker.finished.connect(self.worker.deleteLater)
 
+        self.send_button.setText("Stop")
+        self.send_button.setEnabled(True)
+        self.hud_send_button.setText("Stop")
+        self.hud_send_button.setEnabled(True)
+        if getattr(self, "agent_status_bar", None) is not None:
+            self.agent_status_label.setText(mini_reply_status)
+            self.agent_stop_button.setEnabled(True)
+            self.agent_status_bar.show()
+
         self.worker.start()
+
+    def abort_current_turn(self) -> None:
+        """Emergency kill-switch: stop the active agent turn immediately."""
+        if self.worker is None or not self.worker.isRunning():
+            return
+        self.worker.abort()
+        self.tts.stop()
+        self.stop_viewer_speech()
+        if getattr(self, "agent_status_bar", None) is not None:
+            self.agent_status_label.setText("Stopping...")
+            self.agent_stop_button.setEnabled(False)
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.on_status_update("Stopping...")
+
+    def handle_agent_status(self, status_text: str) -> None:
+        """Update the quiet live status strip while Historia runs tools."""
+        text = str(status_text or "").strip() or "Thinking..."
+        if self._thinking_ui_timer.isActive() and text != "Thinking...":
+            self._thinking_ui_timer.stop()
+        self.input_box.setPlaceholderText(text)
+        self.hud_input.setPlaceholderText(text)
+        if getattr(self, "agent_status_bar", None) is not None:
+            self.agent_status_label.setText(text)
+            self.agent_status_bar.show()
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.on_status_update(text)
+
+    def handle_cancelled(self, partial_reply: str) -> None:
+        """Clean up cleanly when the user aborts an active turn."""
+        self.tts.stop()
+        self.stop_viewer_speech()
+
+        if self._vrm_thinking_active:
+            self._vrm_thinking_active = False
+            self.return_viewer_to_idle()
+        self._turn_tag_filter = None
+        self._vrm_last_activity = time.monotonic()
+
+        if partial_reply:
+            self.messages.append(ChatMessage("assistant", partial_reply))
+        self.append_system_message("Stopped by user.")
+
+        if getattr(self, "mini_panel", None) is not None:
+            self.mini_panel.on_status_update("Stopped")
+            self.mini_panel.on_reply_finished()
+
+        self.restore_buttons()
+        self.worker = None
 
     # ========================================================
     # SCREENSHOT VISION
@@ -5401,6 +5559,15 @@ class ChatWindow(QMainWindow):
             except Exception as exc:
                 print(f"Error stopping screenshot watcher: {exc}")
 
+        if (
+            getattr(self, "_abort_hotkey_bridge", None)
+            is not None
+        ):
+            try:
+                self._abort_hotkey_bridge.stop()
+            except Exception as exc:
+                print(f"Error stopping abort hotkey: {exc}")
+
         self.tts.stop()
         self.stop_viewer_speech()
 
@@ -5437,6 +5604,7 @@ class ChatWindow(QMainWindow):
             and self.worker.isRunning()
         ):
 
+            self.worker.abort()
             self.worker.requestInterruption()
 
             self.worker.wait(

@@ -311,7 +311,15 @@ def run_shell(
     return "\n".join(body_parts)
 
 
-def dispatch(tool_name: str, arguments: dict) -> str:
+def format_status(tool_name: str, arguments: dict) -> str:
+    cmd = str(arguments.get("command") or "").strip()
+    if cmd:
+        short = cmd if len(cmd) <= 40 else cmd[:37] + "..."
+        return f"Running command: {short}"
+    return "Running shell command..."
+
+
+def dispatch(tool_name: str, arguments: dict, abort_event=None) -> str:
     """Dispatch a shell tool call from ``WebAgent``."""
     if tool_name != "run_shell":
         return f"Unknown shell tool: {tool_name}"

@@ -16,15 +16,21 @@ To add a new agent tool later:
 from __future__ import annotations
 
 from typing import Iterable
+import threading
 
-from . import shell
+from . import desktop, shell
 
 _TOOL_MODULES = (
     shell,
+    desktop,
 )
 
 TOOL_NAMES: frozenset[str] = frozenset().union(
     *(mod.TOOL_NAMES for mod in _TOOL_MODULES)
+)
+
+STATEFUL_TOOL_NAMES: frozenset[str] = frozenset().union(
+    *(getattr(mod, "STATEFUL_TOOL_NAMES", frozenset()) for mod in _TOOL_MODULES)
 )
 
 
@@ -147,9 +153,44 @@ def handles(tool_name: str) -> bool:
     return tool_name in TOOL_NAMES
 
 
-def dispatch(tool_name: str, arguments: dict) -> str:
+def is_stateful(tool_name: str) -> bool:
+    """Return True if ``tool_name`` inspects or mutates live state and may be
+    legitimately called again with the same arguments later in the same turn."""
+    return tool_name in STATEFUL_TOOL_NAMES
+
+
+def format_status(tool_name: str, arguments: dict) -> str:
+    """Return a short human-readable status message for the live UI strip."""
+    for mod in _TOOL_MODULES:
+        if mod.handles(tool_name):
+            formatter = getattr(mod, "format_status", None)
+            if callable(formatter):
+                try:
+                    return str(formatter(tool_name, arguments))
+                except Exception:
+                    pass
+    return f"Running {tool_name}..."
+
+
+def dispatch(
+    tool_name: str,
+    arguments: dict,
+    abort_event: threading.Event | None = None,
+    enabled_tools: set[str] | frozenset[str] | None = None,
+) -> str | list[dict]:
     """Route one tool call to the module that owns it."""
     for mod in _TOOL_MODULES:
         if mod.handles(tool_name):
-            return mod.dispatch(tool_name, arguments)
+            try:
+                return mod.dispatch(
+                    tool_name,
+                    arguments,
+                    abort_event=abort_event,
+                    enabled_tools=enabled_tools,
+                )
+            except TypeError:
+                try:
+                    return mod.dispatch(tool_name, arguments, abort_event=abort_event)
+                except TypeError:
+                    return mod.dispatch(tool_name, arguments)
     return f"Unknown agent tool: {tool_name}"

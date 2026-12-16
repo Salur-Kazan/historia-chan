@@ -23,13 +23,10 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
-try:
-    from pynput import keyboard as _pynput_keyboard
+from tools.pynput_loader import load_pynput_keyboard
 
-    _PYNPUT_AVAILABLE = True
-except ImportError:  # pragma: no cover - environment dependent
-    _pynput_keyboard = None
-    _PYNPUT_AVAILABLE = False
+_pynput_keyboard, _PYNPUT_ERROR = load_pynput_keyboard()
+_PYNPUT_AVAILABLE = _pynput_keyboard is not None
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +190,7 @@ class GlobalHotkeyBridge(QObject):
         if not self._enabled or not self._hotkey:
             return
         if not _PYNPUT_AVAILABLE:
-            self.error.emit("pynput is not installed; global shortcut disabled.")
+            self.error.emit(_PYNPUT_ERROR or "pynput is not installed; global shortcut disabled.")
             return
 
         combo = normalize_pynput_combo(self._hotkey)
@@ -267,7 +264,7 @@ class GlobalPushToTalkBridge(QObject):
         if not self._enabled or not self._target_tokens:
             return
         if not _PYNPUT_AVAILABLE:
-            self.error.emit("pynput is not installed; global Push-to-Talk disabled.")
+            self.error.emit(_PYNPUT_ERROR or "pynput is not installed; global Push-to-Talk disabled.")
             return
 
         try:

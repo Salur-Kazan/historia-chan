@@ -4,6 +4,7 @@ import base64
 import functools
 import http.server
 import json
+import random
 import time
 import shutil
 import socketserver
@@ -86,8 +87,21 @@ from llm.server_manager import (
 from memory.store import MemoryStore
 from memory.extractor import MemoryExtractor
 from memory.worker import MemoryWorker
+import agent_tools
+from ui.agent_tools_tab import AgentToolsTab
 from ui.llama_options_tab import LlamaOptionsTab
 from ui.memory_workbench import MemoryWorkbenchWidget
+from ui.vrm_director import (
+    StreamingTagFilter,
+    THINKING_ANIMATION,
+    VrmAnimationConfig,
+    VrmDevPanel,
+    VrmReaction,
+    build_vrm_prompt_instruction,
+    get_animation_expression,
+    infer_fallback_reaction,
+    parse_reply_directive,
+)
 from ui.mini_panel import MiniPanelController, create_historia_tray_icon
 from speech.stt import PushToTalkWorker, SpeechRecognitionWorker
 from speech.tts import KokoroTTS
@@ -268,6 +282,25 @@ class ChatWindow(QMainWindow):
 
         self.viewer_directory = Path(__file__).resolve().parent.parent
 
+        self.vrm_anim_config = VrmAnimationConfig(self.viewer_directory)
+        self._turn_tag_filter: StreamingTagFilter | None = None
+        self._turn_reaction_applied: bool = False
+        self._vrm_thinking_active: bool = False
+        self._vrm_last_activity: float = time.monotonic()
+        self._vrm_last_idle_anim: str | None = None
+
+        # Periodic check for >1 minute idle animations (random chance every 15s)
+        self._vrm_idle_timer = QTimer(self)
+        self._vrm_idle_timer.setInterval(15000)
+        self._vrm_idle_timer.timeout.connect(self._on_vrm_idle_tick)
+        self._vrm_idle_timer.start()
+
+        # Animated "Thinking..." placeholder in input boxes while waiting for tokens
+        self._thinking_dots = 0
+        self._thinking_ui_timer = QTimer(self)
+        self._thinking_ui_timer.setInterval(450)
+        self._thinking_ui_timer.timeout.connect(self._tick_thinking_indicator)
+
         self.viewer_server = LocalWebServer(
             directory=str(self.viewer_directory),
             host="127.0.0.1",
@@ -316,6 +349,7 @@ class ChatWindow(QMainWindow):
             "llm_server_path": "",
             "llm_model_path": "",
             "llm_mmproj_path": "",
+            "llm_mtp_path": "",
             "llm_server_host": DEFAULT_HOST,
             "llm_server_port": DEFAULT_PORT,
             "llm_ctx_size": DEFAULT_CTX_SIZE,
@@ -325,6 +359,8 @@ class ChatWindow(QMainWindow):
             "llm_unload_policy": POLICY_IDLE,
             "llm_idle_timeout_minutes": DEFAULT_IDLE_TIMEOUT_MINUTES,
             "llm_prewarm_enabled": True,
+            # Per-tool toggles for agent_tools/ (Agent Tools sub-tab)
+            "agent_tools_enabled": agent_tools.default_enabled_map(),
         }
         self.character_customization = {}
 
@@ -352,6 +388,14 @@ class ChatWindow(QMainWindow):
         self._llama_status_timer.timeout.connect(self._on_llama_countdown_tick)
 
         self.agent = WebAgent(server_manager=self.llama_server)
+        self.system_options["agent_tools_enabled"] = (
+            agent_tools.resolve_enabled_map(
+                self.system_options.get("agent_tools_enabled")
+            )
+        )
+        self.agent.set_enabled_agent_tools(
+            self.system_options["agent_tools_enabled"]
+        )
 
         # Migrate legacy Google-search options (removed when the search
         # backend moved to pluggable providers, e.g. Tavily).  The old
@@ -914,13 +958,63 @@ class ChatWindow(QMainWindow):
 
         overlay_layout.setContentsMargins(
             28,
-            28,
+            16,
             28,
             12,
         )
 
-        overlay_layout.addStretch(
-            1
+        # ---- Top bar on Model page: VRM Dev Tools toggle ----
+        model_top_bar = QHBoxLayout()
+        model_top_bar.setContentsMargins(0, 0, 0, 0)
+        model_top_bar.setSpacing(6)
+        model_top_bar.addStretch(1)
+
+        self.vrm_dev_toggle_button = QPushButton("Dev Tools")
+        self.vrm_dev_toggle_button.setObjectName("vrmDevToggleButton")
+        self.vrm_dev_toggle_button.setCheckable(True)
+        self.vrm_dev_toggle_button.setToolTip(
+            "Open the VRM Animation & Expression Developer Tool."
+        )
+        self.vrm_dev_toggle_button.toggled.connect(self.toggle_vrm_dev_panel)
+        model_top_bar.addWidget(self.vrm_dev_toggle_button)
+        overlay_layout.addLayout(model_top_bar)
+
+        # ---- Middle area: transparent spacer on left, Dev Panel on right ----
+        model_mid_row = QHBoxLayout()
+        model_mid_row.setContentsMargins(0, 0, 0, 0)
+        model_mid_row.addStretch(1)
+
+        self.vrm_dev_panel = VrmDevPanel(
+            self.vrm_anim_config,
+            on_play_animation=lambda fn, loop: self.play_viewer_animation(
+                fn,
+                loop=loop,
+                return_to_idle=not loop,
+                clear_emotion_on_idle=not loop,
+                with_expression=True,
+            ),
+            on_return_to_idle=self.return_viewer_to_idle,
+            on_pause_animation=self.pause_viewer_animation,
+            on_resume_animation=self.resume_viewer_animation,
+            on_stop_animation=self.stop_viewer_animation,
+            on_set_emotion=lambda em, w: self.set_viewer_emotion(
+                em, w, hold_ms=0
+            ),
+            on_set_expression=self.set_viewer_expression,
+            on_reset_expressions=self.reset_viewer_expressions,
+            on_request_expressions=self.query_viewer_expressions,
+            on_close=lambda: self.vrm_dev_toggle_button.setChecked(False),
+        )
+        self.vrm_dev_panel.hide()
+        model_mid_row.addWidget(self.vrm_dev_panel)
+
+        overlay_layout.addLayout(
+            model_mid_row,
+            1,
+        )
+
+        self.model_webview.loadFinished.connect(
+            self._on_model_webview_load_finished
         )
 
         self.hud_panel = QWidget()
@@ -1585,7 +1679,19 @@ class ChatWindow(QMainWindow):
         self.llama_options_tab.unload_requested.connect(self.unload_llm_now)
         self.llama_options_tab.restart_requested.connect(self.restart_llm_now)
 
+        # ============================
+        # SUB-TAB: AGENT TOOLS
+        # Per-tool session toggles for every tool in agent_tools/.
+        # ============================
+        self.agent_tools_tab = AgentToolsTab(
+            self.system_options.get("agent_tools_enabled")
+        )
+        self.agent_tools_tab.tools_changed.connect(
+            self.on_agent_tools_changed
+        )
+
         self.options_tabs.addTab(self.system_options_tab, "System Options")
+        self.options_tabs.addTab(self.agent_tools_tab, "Agent Tools")
         self.options_tabs.addTab(self.llama_options_tab, "llama.cpp")
         self.options_tabs.addTab(self.vision_options_tab, "Vision Options")
         self.options_tabs.addTab(self.mini_panel_options_tab, "Mini Panel Options")
@@ -2165,6 +2271,91 @@ class ChatWindow(QMainWindow):
                 border: 1px solid #383d49;
                 border-radius: 12px;
             }
+
+            /* VRM DEVELOPER TOOL PANEL */
+            QPushButton#vrmDevToggleButton {
+                background: rgba(24, 27, 35, 210);
+                color: #cfd5e0;
+                border: 1px solid #383d49;
+                border-radius: 8px;
+                padding: 5px 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton#vrmDevToggleButton:hover {
+                background: rgba(38, 43, 56, 230);
+                border-color: #6b7285;
+            }
+            QPushButton#vrmDevToggleButton:checked {
+                background: rgba(36, 48, 56, 235);
+                border: 1px solid #b8fff5;
+                color: #eafffc;
+            }
+            QFrame#vrmDevPanel {
+                background: rgba(22, 24, 31, 228);
+                border: 1px solid #383d49;
+                border-radius: 12px;
+            }
+            QLabel#vrmDevTitle {
+                background: transparent;
+                font-size: 14px;
+                font-weight: 700;
+                color: #ffffff;
+            }
+            QLabel#vrmDevSection {
+                background: transparent;
+                font-size: 12px;
+                font-weight: 700;
+                color: #b8fff5;
+                padding-top: 2px;
+            }
+            QLabel#vrmDevStatus {
+                background: rgba(15, 17, 22, 180);
+                border: 1px solid #2b303c;
+                border-radius: 6px;
+                padding: 5px 8px;
+                font-size: 11px;
+                color: #cfd5e0;
+            }
+            QLabel#vrmDevHint {
+                background: transparent;
+                font-size: 11px;
+                color: #9ba3b4;
+            }
+            QScrollArea#vrmDevScroll, QWidget#vrmDevBody {
+                background: transparent;
+            }
+            QCheckBox#vrmDevCheckbox {
+                background: transparent;
+                color: #e2e6ef;
+                font-size: 12px;
+                spacing: 6px;
+            }
+            QPushButton#vrmDevSmallBtn {
+                background: #232733;
+                color: #dce1ec;
+                border: 1px solid #383d49;
+                border-radius: 6px;
+                padding: 4px 8px;
+                font-size: 11px;
+            }
+            QPushButton#vrmDevSmallBtn:hover {
+                background: #2f3545;
+                border-color: #5b6478;
+            }
+            QPushButton#vrmDevPlayBtn {
+                background: #253340;
+                color: #d8f8ff;
+                border: 1px solid #3c5d72;
+                border-radius: 6px;
+                padding: 3px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton#vrmDevPlayBtn:hover {
+                background: #2e4354;
+                border-color: #7ccce4;
+            }
             QLabel#instructionsTitle {
                 background: transparent;
                 font-size: 14px;
@@ -2603,6 +2794,12 @@ class ChatWindow(QMainWindow):
         """
         self.tts.stop()
         self.stop_viewer_speech()
+
+        if self._vrm_thinking_active:
+            self._vrm_thinking_active = False
+            self.return_viewer_to_idle()
+        self._turn_tag_filter = None
+        self._vrm_last_activity = time.monotonic()
         self._pcm_chunks.clear()
         self._audio_sent_to_browser = False
 
@@ -3292,6 +3489,12 @@ class ChatWindow(QMainWindow):
 
         self.tts.stop()
         self.stop_viewer_speech()
+
+        if self._vrm_thinking_active:
+            self._vrm_thinking_active = False
+            self.return_viewer_to_idle()
+        self._turn_tag_filter = None
+        self._vrm_last_activity = time.monotonic()
         self._pcm_chunks.clear()
         self._audio_sent_to_browser = False
 
@@ -3993,10 +4196,34 @@ class ChatWindow(QMainWindow):
         )
 
         self._sync_voice_button_labels()
+        self._stop_thinking_indicator()
 
         if getattr(self, "mini_panel", None) is not None:
             self.mini_panel.sync_busy_state(False)
             self.mini_panel.set_ptt_state("idle")
+
+    def _start_thinking_indicator(self) -> None:
+        self._thinking_dots = 0
+        self._tick_thinking_indicator()
+        self._thinking_ui_timer.start()
+
+    def _tick_thinking_indicator(self) -> None:
+        self._thinking_dots = (self._thinking_dots % 3) + 1
+        text = "Thinking" + ("." * self._thinking_dots)
+        self.input_box.setPlaceholderText(text)
+        self.hud_input.setPlaceholderText(text)
+
+    def _set_replying_indicator(self) -> None:
+        if self._thinking_ui_timer.isActive():
+            self._thinking_ui_timer.stop()
+            self.input_box.setPlaceholderText("Replying...")
+            self.hud_input.setPlaceholderText("Replying...")
+
+    def _stop_thinking_indicator(self) -> None:
+        if self._thinking_ui_timer.isActive():
+            self._thinking_ui_timer.stop()
+        self.input_box.setPlaceholderText("Write a message...")
+        self.hud_input.setPlaceholderText("Write a message...")
 
     # ========================================================
     # VRM SPEECH / LIP SYNC
@@ -4052,6 +4279,201 @@ class ChatWindow(QMainWindow):
         self._run_viewer_javascript(
             "window.HistoriaVRM?.stopSpeech();"
         )
+
+    # ========================================================
+    # VRM ANIMATIONS, EXPRESSIONS & DEV TOOL
+    # ========================================================
+
+    def toggle_vrm_dev_panel(self, checked: bool) -> None:
+        if checked:
+            self.vrm_dev_panel.show()
+            self.vrm_dev_panel.refresh_all()
+        else:
+            self.vrm_dev_panel.hide()
+
+    def _on_model_webview_load_finished(self, ok: bool) -> None:
+        if not ok:
+            return
+        # Give the VRM model a moment to finish async loading, then refresh expressions.
+        if getattr(self, "vrm_dev_panel", None) is not None and self.vrm_dev_panel.isVisible():
+            QTimer.singleShot(
+                1800,
+                lambda: self.query_viewer_expressions(
+                    self.vrm_dev_panel.update_available_expressions
+                ),
+            )
+
+    def play_viewer_animation(
+        self,
+        filename: str,
+        *,
+        loop: bool = False,
+        return_to_idle: bool = True,
+        clear_emotion_on_idle: bool = False,
+        with_expression: bool = False,
+    ) -> None:
+        self._vrm_last_activity = time.monotonic()
+
+        if with_expression:
+            em, weight = get_animation_expression(filename)
+            if em != "neutral":
+                self.set_viewer_emotion(em, weight, hold_ms=0 if loop else 12000)
+            else:
+                self.reset_viewer_expressions()
+
+        encoded_name = json.dumps(str(filename), ensure_ascii=False)
+        if loop and str(filename).lower() == THINKING_ANIMATION.lower():
+            self._run_viewer_javascript(
+                f"window.HistoriaVRM?.playHoldLoop({encoded_name});"
+            )
+            return
+
+        loop_js = "true" if loop else "false"
+        idle_js = "true" if return_to_idle else "false"
+        clear_js = "true" if clear_emotion_on_idle else "false"
+        self._run_viewer_javascript(
+            f"window.HistoriaVRM?.playEmote({encoded_name}, "
+            f"{{ loop: {loop_js}, returnToIdle: {idle_js}, "
+            f"clearEmotionOnIdle: {clear_js} }});"
+        )
+
+    def _on_vrm_idle_tick(self) -> None:
+        if not self.vrm_anim_config.auto_react_enabled:
+            return
+        if self.worker is not None or self._vrm_thinking_active:
+            return
+        if self._active_model_webview() is None:
+            return
+
+        elapsed = time.monotonic() - self._vrm_last_activity
+        # Must wait more than 1 minute before playing an idle animation
+        if elapsed <= 60.0:
+            return
+
+        # Random chance on each 15s tick after 60s (guaranteed by 120s)
+        if elapsed < 120.0 and random.random() > 0.35:
+            return
+
+        anim = self.vrm_anim_config.pick_random_idle_animation(
+            self._vrm_last_idle_anim
+        )
+        if not anim:
+            return
+
+        self._vrm_last_idle_anim = anim
+        self._vrm_last_activity = time.monotonic()
+        em, _w = get_animation_expression(anim)
+        self.play_viewer_animation(
+            anim,
+            loop=False,
+            return_to_idle=True,
+            clear_emotion_on_idle=True,
+            with_expression=True,
+        )
+        if getattr(self, "vrm_dev_panel", None) is not None:
+            self.vrm_dev_panel.set_status(
+                f"Idle animation: {Path(anim).stem} | face={em}"
+            )
+
+    def return_viewer_to_idle(self) -> None:
+        self._run_viewer_javascript(
+            "window.HistoriaVRM?.returnToIdle();"
+        )
+
+    def pause_viewer_animation(self) -> None:
+        self._run_viewer_javascript(
+            "window.HistoriaVRM?.pauseAnimation();"
+        )
+
+    def resume_viewer_animation(self) -> None:
+        self._run_viewer_javascript(
+            "window.HistoriaVRM?.resumeAnimation();"
+        )
+
+    def stop_viewer_animation(self) -> None:
+        self._run_viewer_javascript(
+            "window.HistoriaVRM?.stopAnimation();"
+        )
+
+    def set_viewer_emotion(
+        self,
+        emotion: str,
+        weight: float = 0.75,
+        *,
+        hold_ms: int = 12000,
+    ) -> None:
+        encoded_emotion = json.dumps(str(emotion), ensure_ascii=False)
+        clamped = max(0.0, min(1.0, float(weight)))
+        self._run_viewer_javascript(
+            f"window.HistoriaVRM?.setEmotion({encoded_emotion}, {clamped:.3f}, "
+            f"{{ holdMs: {int(hold_ms)} }});"
+        )
+
+    def set_viewer_expression(
+        self,
+        name: str,
+        weight: float,
+    ) -> None:
+        encoded_name = json.dumps(str(name), ensure_ascii=False)
+        clamped = max(0.0, min(1.0, float(weight)))
+        self._run_viewer_javascript(
+            f"window.HistoriaVRM?.setExpression({encoded_name}, {clamped:.3f});"
+        )
+
+    def reset_viewer_expressions(self) -> None:
+        self._run_viewer_javascript(
+            "window.HistoriaVRM?.clearEmotions();"
+        )
+
+    def query_viewer_expressions(self, callback) -> None:
+        target_view = self._active_model_webview()
+        if target_view is None:
+            return
+        try:
+            target_view.page().runJavaScript(
+                "window.HistoriaVRM?.getAvailableExpressions?.() || []",
+                lambda res: callback(list(res)) if isinstance(res, list) else None,
+            )
+        except Exception:
+            pass
+
+    def _apply_vrm_reaction(self, reaction: VrmReaction) -> None:
+        was_thinking = self._vrm_thinking_active
+        self._vrm_thinking_active = False
+        self._vrm_last_activity = time.monotonic()
+
+        if not self.vrm_anim_config.auto_react_enabled:
+            if was_thinking:
+                self.return_viewer_to_idle()
+            return
+
+        self.set_viewer_emotion(
+            reaction.emotion,
+            reaction.weight,
+            hold_ms=12000,
+        )
+
+        if reaction.animation and self.vrm_anim_config.is_enabled(reaction.animation):
+            self.play_viewer_animation(
+                reaction.animation,
+                loop=False,
+                return_to_idle=True,
+                clear_emotion_on_idle=False,
+                with_expression=False,
+            )
+        elif was_thinking:
+            # Thinking finished with no body emote — exit the Thinking loop smoothly
+            self.return_viewer_to_idle()
+
+        if getattr(self, "vrm_dev_panel", None) is not None:
+            anim_note = (
+                f", anim={Path(reaction.animation).stem}"
+                if reaction.animation
+                else ""
+            )
+            self.vrm_dev_panel.set_status(
+                f"Chat reaction ({reaction.source}): mood={reaction.emotion}{anim_note}"
+            )
 
     def handle_tts_audio_chunk(
         self,
@@ -4123,6 +4545,12 @@ class ChatWindow(QMainWindow):
 
         self.tts.stop()
         self.stop_viewer_speech()
+
+        if self._vrm_thinking_active:
+            self._vrm_thinking_active = False
+            self.return_viewer_to_idle()
+        self._turn_tag_filter = None
+        self._vrm_last_activity = time.monotonic()
         self._pcm_chunks.clear()
         self._audio_sent_to_browser = False
 
@@ -4244,6 +4672,16 @@ class ChatWindow(QMainWindow):
                 }
             )
 
+        if self.vrm_anim_config.auto_react_enabled:
+            extra_system.append(
+                {
+                    "role": "system",
+                    "content": build_vrm_prompt_instruction(
+                        self.vrm_anim_config.enabled_chat_animations()
+                    ),
+                }
+            )
+
         for offset, block in enumerate(extra_system):
             history_dicts.insert(1 + offset, block)
 
@@ -4261,6 +4699,30 @@ class ChatWindow(QMainWindow):
         # A new turn: she has not spoken in the game for it yet, which is what
         # decides later whether her reply is mirrored into the world too.
         self._game_said_this_turn = False
+        self._turn_tag_filter = StreamingTagFilter(
+            self.vrm_anim_config.enabled_chat_animations()
+        )
+        self._turn_reaction_applied = False
+        self._vrm_last_activity = time.monotonic()
+        self._start_thinking_indicator()
+
+        # Enter smooth hold-loop Thinking animation while generating a reply
+        if (
+            self.vrm_anim_config.auto_react_enabled
+            and self.vrm_anim_config.thinking_enabled()
+        ):
+            self._vrm_thinking_active = True
+            self.play_viewer_animation(
+                THINKING_ANIMATION,
+                loop=True,
+                return_to_idle=False,
+                clear_emotion_on_idle=False,
+                with_expression=True,
+            )
+            if getattr(self, "vrm_dev_panel", None) is not None:
+                self.vrm_dev_panel.set_status("Thinking... (Thinking.vrma)")
+        else:
+            self._vrm_thinking_active = False
 
         mini_reply_status = "Thinking..."
         if self.llama_server.is_managed:
@@ -4482,6 +4944,12 @@ class ChatWindow(QMainWindow):
 
         self.tts.stop()
         self.stop_viewer_speech()
+
+        if self._vrm_thinking_active:
+            self._vrm_thinking_active = False
+            self.return_viewer_to_idle()
+        self._turn_tag_filter = None
+        self._vrm_last_activity = time.monotonic()
         self._pcm_chunks.clear()
         self._audio_sent_to_browser = False
 
@@ -4671,21 +5139,36 @@ class ChatWindow(QMainWindow):
         token: str,
     ) -> None:
 
+        display_token = token
+        if self._turn_tag_filter is not None:
+            display_token = self._turn_tag_filter.feed(token)
+            if (
+                self._turn_tag_filter.reaction is not None
+                and not self._turn_reaction_applied
+            ):
+                self._turn_reaction_applied = True
+                self._apply_vrm_reaction(self._turn_tag_filter.reaction)
+
+        if not display_token:
+            return
+
+        self._set_replying_indicator()
+
         self.chat_view.insertPlainText(
-            token
+            display_token
         )
 
         self.hud_log.insertPlainText(
-            token
+            display_token
         )
 
         self.scroll_chat_to_bottom()
 
         if getattr(self, "mini_panel", None) is not None:
-            self.mini_panel.on_reply_token(token)
+            self.mini_panel.on_reply_token(display_token)
 
         if self.system_options.get("tts_enabled", True):
-            self.tts.feed_text(token)
+            self.tts.feed_text(display_token)
 
     # ========================================================
     # REPLY
@@ -4695,6 +5178,42 @@ class ChatWindow(QMainWindow):
         self,
         reply: str,
     ) -> None:
+
+        if self._turn_tag_filter is not None:
+            leftover = self._turn_tag_filter.flush()
+            if leftover:
+                self.chat_view.insertPlainText(leftover)
+                self.hud_log.insertPlainText(leftover)
+                self.scroll_chat_to_bottom()
+                if getattr(self, "mini_panel", None) is not None:
+                    self.mini_panel.on_reply_token(leftover)
+                if self.system_options.get("tts_enabled", True):
+                    self.tts.feed_text(leftover)
+
+        chat_anims = self.vrm_anim_config.enabled_chat_animations()
+        clean_reply, parsed_reaction = parse_reply_directive(
+            reply,
+            chat_anims,
+        )
+        reply = clean_reply
+
+        if self.vrm_anim_config.auto_react_enabled and not self._turn_reaction_applied:
+            self._turn_reaction_applied = True
+            if parsed_reaction is not None:
+                self._apply_vrm_reaction(parsed_reaction)
+            else:
+                fallback_reaction = infer_fallback_reaction(
+                    self._latest_user_text(),
+                    reply,
+                    chat_anims,
+                )
+                self._apply_vrm_reaction(fallback_reaction)
+        elif self._vrm_thinking_active:
+            self._vrm_thinking_active = False
+            self.return_viewer_to_idle()
+
+        self._turn_tag_filter = None
+        self._vrm_last_activity = time.monotonic()
 
         self.messages.append(
             ChatMessage(
@@ -4785,6 +5304,12 @@ class ChatWindow(QMainWindow):
 
         self.tts.stop()
         self.stop_viewer_speech()
+
+        if self._vrm_thinking_active:
+            self._vrm_thinking_active = False
+            self.return_viewer_to_idle()
+        self._turn_tag_filter = None
+        self._vrm_last_activity = time.monotonic()
 
         self.append_system_message(
             f"Request failed: {message}"
@@ -4879,6 +5404,12 @@ class ChatWindow(QMainWindow):
         self.tts.stop()
         self.stop_viewer_speech()
 
+        if self._vrm_thinking_active:
+            self._vrm_thinking_active = False
+            self.return_viewer_to_idle()
+        self._turn_tag_filter = None
+        self._vrm_last_activity = time.monotonic()
+
         if (
             self.ptt_worker is not None
             and self.ptt_worker.isRunning()
@@ -4958,6 +5489,12 @@ class ChatWindow(QMainWindow):
         self.system_options.update(updated)
         self.save_system_options()
         self.apply_llama_server_options(initial=False)
+
+    def on_agent_tools_changed(self, tool_states: dict) -> None:
+        resolved = agent_tools.resolve_enabled_map(tool_states)
+        self.system_options["agent_tools_enabled"] = resolved
+        self.agent.set_enabled_agent_tools(resolved)
+        self.save_system_options()
 
     def prewarm_llm(self, reason: str = "") -> None:
         """Trigger non-blocking background warm-up if managed + pre-warm enabled."""

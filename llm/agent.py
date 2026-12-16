@@ -14,33 +14,29 @@ import json
 import logging
 import re
 import time
-from typing import Iterator
+from typing import Iterable, Iterator
 
+import agent_tools
 from .client import LlamaCppClient, LlamaCppConfig
 from .safe_web_tool import SafeWebTool, get_tool_schemas, dispatch
 
 logger = logging.getLogger(__name__)
 
-#: Rounds inside one user turn. Four is plenty for "look, then act, then
-# read the answer"; eight only ever meant a stuck model could spend twice
-# as many calls before the user gave up waiting.
-MAX_TOOL_ROUNDS = 4
+#: Rounds inside one user turn. Raised so multi-step agent tasks (such as
+#: inspecting folders, creating directories, moving files, and verifying)
+#: have room to finish without stopping halfway.
+MAX_TOOL_ROUNDS = 12
 
-#: Wall-clock budget for one turn. llama.cpp answers in seconds, so a turn
-# still running after a minute and a half is stuck, and ending it with an
-# answer beats hanging until the user kills the server.
-TURN_BUDGET_SECONDS = 90.0
+#: Wall-clock budget for one turn. Multi-step shell + local model turns
+#: need more room than a single web lookup, while still capping a stuck turn.
+TURN_BUDGET_SECONDS = 180.0
 
 #: Two tool errors in a row means what she is reaching for is not going
-# to work this turn; answering from what she has beats another attempt.
+#: to work this turn; answering from what she has beats another attempt.
 MAX_CONSECUTIVE_TOOL_FAILURES = 2
 
-#: Tool calls allowed in one turn, counting across rounds. A round cap
-# alone is not enough: a model that emits several calls per reply can
-# spend 4 rounds on 10 lookups, each a different query, and every one of
-# them is legal under the repeat guard. Past this many calls the turn is
-# a search that is not converging.
-MAX_TOOL_CALLS = 6
+#: Tool calls allowed in one turn, counting across rounds.
+MAX_TOOL_CALLS = 24
 
 #: Tools owned by this agent, as opposed to the extra ones other subsystems
 #: register (see WebAgent.set_extra_tools).
@@ -263,7 +259,15 @@ def _args_of(function: dict) -> dict:
 
 def _is_failure(result: str, previous: int) -> int:
     """Consecutive tool failures, 0 meaning "this one worked"."""
-    lowered = (result or "").lower()
+    text = (result or "").strip()
+    if text.startswith("[exit_code:"):
+        # Shell commands report their exact exit code; a listing that happens
+        # to contain a file named "error.log" is not a tool failure.
+        if text.startswith("[exit_code: 0 "):
+            return 0
+        return previous + 1
+
+    lowered = text.lower()
     if any(marker in lowered for marker in _FAILURE_MARKERS):
         return previous + 1
     return 0
@@ -293,6 +297,7 @@ class WebAgent:
         )
         self.web = SafeWebTool()
         self.tools = get_tool_schemas()
+        self.enabled_agent_tools: set[str] = agent_tools.default_enabled_names()
 
         self.extra_tools: list[dict] = []
         self.extra_guideline: str = ""
@@ -324,19 +329,63 @@ class WebAgent:
         self.extra_dispatch = dispatcher if self.extra_tools else None
         self.extra_guideline = str(guideline or "") if self.extra_tools else ""
 
-    def _all_tools(self) -> list[dict]:
-        return self.tools + self.extra_tools
+    def set_enabled_agent_tools(
+        self,
+        enabled: dict[str, bool] | Iterable[str] | None,
+    ) -> None:
+        """Enable or disable individual tools from ``agent_tools/``."""
+        if enabled is None:
+            self.enabled_agent_tools = agent_tools.default_enabled_names()
+            return
+        if isinstance(enabled, dict):
+            resolved = agent_tools.resolve_enabled_map(enabled)
+            self.enabled_agent_tools = {
+                name for name, is_on in resolved.items() if is_on
+            }
+            return
+        self.enabled_agent_tools = {
+            name for name in enabled if agent_tools.handles(name)
+        }
 
-    def _call_tools(self, messages: list[dict]):
-        return self.client.chat_with_tools(
+    def _all_tools(self) -> list[dict]:
+        enabled = getattr(self, "enabled_agent_tools", None)
+        agent_schemas = (
+            agent_tools.get_tool_schemas(enabled)
+            if enabled is not None
+            else []
+        )
+        return self.tools + agent_schemas + self.extra_tools
+
+    def _combined_guideline(self) -> str:
+        parts: list[str] = []
+        enabled = getattr(self, "enabled_agent_tools", None)
+        if enabled:
+            agent_note = agent_tools.build_guideline(enabled)
+            if agent_note:
+                parts.append(agent_note)
+        if self.extra_guideline:
+            parts.append(self.extra_guideline)
+        return "\n\n".join(parts)
+
+    def _call_tools_stream(self, messages: list[dict]):
+        return self.client.chat_with_tools_stream(
             messages,
             self._all_tools(),
-            extra_guideline=self.extra_guideline,
+            extra_guideline=self._combined_guideline(),
         )
 
     def _run_tool(self, name: str, args: dict) -> str:
-        """Web tools stay in this class; anything else goes to the extra
-        dispatcher."""
+        """Route tool calls to agent_tools, extra subsystem tools, or web tools."""
+        if agent_tools.handles(name):
+            enabled = getattr(self, "enabled_agent_tools", set())
+            if name not in enabled:
+                return f"Tool {name} is not enabled in this session."
+            try:
+                return agent_tools.dispatch(name, args)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("  [agent tool] %s failed", name)
+                return f"Tool {name} failed: {exc}"
+
         if self.extra_dispatch is not None and name not in _WEB_TOOL_NAMES:
             try:
                 return self.extra_dispatch(name, args)
@@ -377,8 +426,16 @@ class WebAgent:
             self.last_rounds = round_num + 1
             logger.debug("=== Agent round %d ===", round_num + 1)
 
-            raw = self._call_tools(messages)
-            assistant_msg = raw["choices"][0]["message"]
+            assistant_msg: dict = {"role": "assistant", "content": "", "tool_calls": None}
+            streamed_any = False
+
+            for event_type, payload in self._call_tools_stream(messages):
+                if event_type == "token":
+                    if payload:
+                        streamed_any = True
+                        yield payload
+                elif event_type == "done":
+                    assistant_msg = payload
 
             content = assistant_msg.get("content") or ""
             tool_calls = assistant_msg.get("tool_calls")
@@ -401,13 +458,11 @@ class WebAgent:
 
             # ── No tool call: this is her answer ──
             if not tool_calls:
+                if streamed_any:
+                    return
                 answer = _strip_tool_markup(content)
                 if not answer:
                     self.last_guard = "empty reply"
-                    # She produced markup, a thinking block, or nothing.
-                    # Logged rather than invented around: a blank answer is
-                    # visible in the HUD instead of a sentence about a
-                    # tool she never used.
                     logger.warning(
                         "  round %d gave an empty reply", round_num + 1,
                     )
@@ -460,7 +515,7 @@ class WebAgent:
             if not fresh:
                 self.last_guard = "repeat guard"
                 logger.info("  every call this turn was a repeat; answering now")
-                yield self._plain_answer(messages)
+                yield from self._plain_answer_stream(messages)
                 return
 
             # ── Time budget ──
@@ -478,18 +533,18 @@ class WebAgent:
                             "content": OUT_OF_TIME_NOTE,
                         }
                     )
-                yield self._plain_answer(messages)
+                yield from self._plain_answer_stream(messages)
                 return
 
             # ── Execute the calls ──
-            for call in fresh:
+            for idx, call in enumerate(fresh):
                 if len(self.last_tool_names) >= MAX_TOOL_CALLS:
                     logger.info(
                         "  %d calls this turn; answering with what she has",
                         MAX_TOOL_CALLS,
                     )
                     self.last_guard = "call cap"
-                    for skipped in fresh[len(self.last_tool_names):]:
+                    for skipped in fresh[idx:]:
                         messages.append(
                             {
                                 "role": "tool",
@@ -497,7 +552,7 @@ class WebAgent:
                                 "content": CALL_CAP_NOTE,
                             }
                         )
-                    yield self._plain_answer(messages)
+                    yield from self._plain_answer_stream(messages)
                     return
 
                 func = call["function"]
@@ -532,35 +587,37 @@ class WebAgent:
                     "  %d failures in a row; answering from what she has",
                     failures,
                 )
-                yield self._plain_answer(messages)
+                yield from self._plain_answer_stream(messages)
                 return
         else:
             # Rounds used up without an answer of her own.
             logger.info("  %d rounds used; asking once for an answer", MAX_TOOL_ROUNDS)
-            yield self._plain_answer(messages)
+            yield from self._plain_answer_stream(messages)
 
-    def _plain_answer(self, messages: list[dict]) -> str:
-        """Ask once for a spoken answer, with no tools offered.
+    def _plain_answer_stream(self, messages: list[dict]) -> Iterator[str]:
+        """Stream a spoken answer with no tools offered."""
+        streamed_any = False
+        final_msg: dict = {}
+        for event_type, payload in self.client.chat_with_tools_stream(
+            messages, tools=None, extra_guideline=None
+        ):
+            if event_type == "token" and payload:
+                streamed_any = True
+                yield payload
+            elif event_type == "done":
+                final_msg = payload
 
-        Not a nudge: no sentence is added to the conversation. The request
-        simply has no tools, so words are the only thing she can produce
-        with what she already has in the history.
-        """
-        raw = self.client.chat_with_tools(messages, tools=None, extra_guideline=None)
-        choice = raw["choices"][0]
-        message = choice["message"]
-        answer = _strip_tool_markup(message.get("content") or "")
-        if not answer:
-            # finish_reason says which kind of emptiness this is: "length"
-            # means the answer was cut off, "tool_calls" that the model
-            # reached for a tool anyway, "stop" that it truly said nothing.
-            logger.warning(
-                "  no words came back without tools (finish: %s, tool_calls: %s); "
-                "staying silent",
-                choice.get("finish_reason"),
-                bool(message.get("tool_calls")),
-            )
-        return answer
+        if not streamed_any:
+            answer = _strip_tool_markup(final_msg.get("content") or "")
+            if answer:
+                yield answer
+            else:
+                logger.warning(
+                    "  no words came back without tools (finish: %s, tool_calls: %s); "
+                    "staying silent",
+                    final_msg.get("finish_reason"),
+                    bool(final_msg.get("tool_calls")),
+                )
 
     def ask(self, messages: list[dict[str, str]]) -> str:
         """One turn, buffered. ``messages`` is the full history."""

@@ -49,11 +49,12 @@ except ImportError:  # pragma: no cover - environment dependent
     _PIL_AVAILABLE = False
 
 try:
-    from pynput import keyboard as _pynput_keyboard
-    _PYNPUT_AVAILABLE = True
-except ImportError:  # pragma: no cover - environment dependent
-    _pynput_keyboard = None
-    _PYNPUT_AVAILABLE = False
+    from tools.pynput_loader import load_pynput_keyboard
+except ImportError:  # pragma: no cover - standalone execution from tools/
+    from pynput_loader import load_pynput_keyboard  # type: ignore[no-redef]
+
+_pynput_keyboard, _PYNPUT_ERROR = load_pynput_keyboard()
+_PYNPUT_AVAILABLE = _pynput_keyboard is not None
 
 logger = logging.getLogger(__name__)
 
@@ -270,7 +271,8 @@ class ScreenshotInputWatcher(threading.Thread):
     def _start_hotkey_listener(self) -> None:
         if not _PYNPUT_AVAILABLE:
             self._report_error(
-                "pynput is not installed, so the screenshot hotkey "
+                _PYNPUT_ERROR
+                or "pynput is not installed, so the screenshot hotkey "
                 "cannot be watched. Install it with: pip install pynput"
             )
             return

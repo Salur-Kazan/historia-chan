@@ -502,6 +502,9 @@
     let currentAction = null;
 
     let currentAnimationClip = null;
+    let currentAnimationName = null;
+    let currentAnimationLooping = false;
+    let pendingIdleHandler = null;
 
     // Preloaded startup animations. They are loaded before the renderer is shown.
     let greetingAnimationClip = null;
@@ -626,6 +629,14 @@
 
 
                     currentVrm = vrm;
+                    // Ensure no emotion expression blocks mouth lip-sync visemes.
+                    if (vrm.expressionManager?.expressions) {
+                        for (const expr of vrm.expressionManager.expressions) {
+                            if (expr && 'overrideMouth' in expr) {
+                                expr.overrideMouth = 'none';
+                            }
+                        }
+                    }
                     // Invalidate cached VRMA clips — they were
                     // retargeted to the old model's bones.
                     vrmaClipCache.clear();
@@ -770,6 +781,46 @@
     // PLAY VRMA
     // ============================================================
 
+    function clearPendingIdleTransition() {
+        if (greetingTimeout) {
+            clearTimeout(greetingTimeout);
+            greetingTimeout = null;
+        }
+        if (pendingIdleHandler && currentMixer) {
+            currentMixer.removeEventListener('finished', pendingIdleHandler);
+        }
+        pendingIdleHandler = null;
+    }
+
+    function resolveVRMAUrl(nameOrUrl) {
+        const raw = String(nameOrUrl || '').trim();
+        if (!raw) {
+            return IDLE_VRMA_URL;
+        }
+        if (
+            raw.startsWith('http://')
+            || raw.startsWith('https://')
+            || raw.startsWith('../')
+            || raw.startsWith('./')
+            || raw.startsWith('/')
+        ) {
+            return encodeURI(raw);
+        }
+        const filename = raw.toLowerCase().endsWith('.vrma')
+            ? raw
+            : `${raw}.vrma`;
+        return VRMA_DIRECTORY + encodeURIComponent(filename);
+    }
+
+    function extractAnimationName(url) {
+        try {
+            const last = String(url || '').split('/').pop() || '';
+            return decodeURIComponent(last);
+        } catch (e) {
+            return String(url || '').split('/').pop() || '';
+        }
+    }
+
     function playAnimationClip(clip, options = {}) {
 
         if (!currentVrm || !currentMixer || !clip) {
@@ -782,7 +833,8 @@
 
         const {
             loop = true,
-            fadeDuration = CROSSFADE_DURATION
+            fadeDuration = CROSSFADE_DURATION,
+            name = null
         } = options;
 
         const mixer = currentMixer;
@@ -824,9 +876,33 @@
 
         currentAction = action;
         currentAnimationClip = clip;
+        currentAnimationLooping = Boolean(loop);
+        if (name) {
+            currentAnimationName = name;
+        }
 
         return action;
 
+    }
+
+    async function returnToIdle(fadeDuration = CROSSFADE_DURATION) {
+        if (!currentVrm || !currentMixer) {
+            return null;
+        }
+        clearPendingIdleTransition();
+        try {
+            if (!idleAnimationClip) {
+                idleAnimationClip = await loadVRMA(IDLE_VRMA_URL);
+            }
+            return playAnimationClip(idleAnimationClip, {
+                loop: true,
+                fadeDuration,
+                name: 'idle.vrma'
+            });
+        } catch (error) {
+            console.error('Could not return to idle VRMA:', error);
+            return null;
+        }
     }
 
     async function playVRMA(url, options = {}) {
@@ -844,24 +920,56 @@
 
             loop = true,
 
-            fadeDuration = CROSSFADE_DURATION
+            fadeDuration = CROSSFADE_DURATION,
+
+            returnToIdle: shouldReturnToIdle = false,
+
+            clearEmotionOnIdle = false
 
         } = options;
 
+        const resolvedUrl = resolveVRMAUrl(url);
+        const animName = extractAnimationName(resolvedUrl);
+
+        clearPendingIdleTransition();
 
         try {
 
-            const clip = await loadVRMA(url);
+            const clip = await loadVRMA(resolvedUrl);
 
 
             const action = playAnimationClip(clip, {
                 loop,
-                fadeDuration
+                fadeDuration,
+                name: animName
             });
+
+            if (!loop && shouldReturnToIdle && currentMixer) {
+                const onFinished = (event) => {
+                    if (event.action !== action) {
+                        return;
+                    }
+                    if (currentMixer) {
+                        currentMixer.removeEventListener('finished', onFinished);
+                    }
+                    if (pendingIdleHandler === onFinished) {
+                        pendingIdleHandler = null;
+                    }
+                    if (currentAction === action) {
+                        if (clearEmotionOnIdle) {
+                            clearEmotions();
+                        }
+                        returnToIdle(CROSSFADE_DURATION);
+                    }
+                };
+                pendingIdleHandler = onFinished;
+                currentMixer.addEventListener('finished', onFinished);
+            }
 
             console.log(
                 'Playing VRMA:',
-                url
+                animName,
+                { loop, returnToIdle: shouldReturnToIdle }
             );
 
             return action;
@@ -870,7 +978,7 @@
 
             console.error(
                 'Could not play VRMA:',
-                url,
+                resolvedUrl,
                 error
             );
 
@@ -880,12 +988,121 @@
 
     }
 
+    async function playEmote(nameOrUrl, options = {}) {
+        const {
+            loop = false,
+            fadeDuration = 0.45,
+            returnToIdle: shouldReturnToIdle = true,
+            clearEmotionOnIdle = false
+        } = options;
+
+        return playVRMA(nameOrUrl, {
+            loop,
+            fadeDuration,
+            returnToIdle: shouldReturnToIdle,
+            clearEmotionOnIdle
+        });
+    }
+
+    async function playHoldLoop(nameOrUrl, options = {}) {
+        if (!currentVrm || !currentMixer) {
+            throw new Error('The VRM model is not loaded.');
+        }
+
+        const {
+            holdStartFrac = 0.25,
+            holdEndFrac = 0.68,
+            fadeDuration = 0.45
+        } = options;
+
+        const resolvedUrl = resolveVRMAUrl(nameOrUrl);
+        const animName = extractAnimationName(resolvedUrl);
+
+        clearPendingIdleTransition();
+
+        const clip = await loadVRMA(resolvedUrl);
+        const fps = 30;
+        const totalFrames = Math.max(4, Math.round(clip.duration * fps));
+        const startFrame = Math.max(1, Math.min(totalFrames - 2, Math.round(totalFrames * holdStartFrac)));
+        const endFrame = Math.max(startFrame + 2, Math.min(totalFrames - 1, Math.round(totalFrames * holdEndFrac)));
+
+        // If the clip is too short to split cleanly, fall back to ping-ponging the whole clip.
+        if (clip.duration < 1.0 || endFrame - startFrame < 4) {
+            const action = currentMixer.clipAction(clip);
+            action.reset();
+            action.setLoop(THREE.LoopPingPong, Infinity);
+            action.clampWhenFinished = false;
+            if (currentAction && currentAction !== action) {
+                action.crossFadeFrom(currentAction, fadeDuration, false);
+            }
+            action.play();
+            currentAction = action;
+            currentAnimationClip = clip;
+            currentAnimationLooping = true;
+            currentAnimationName = animName;
+            return action;
+        }
+
+        const introClip = THREE.AnimationUtils.subclip(
+            clip,
+            `${animName}_intro`,
+            0,
+            startFrame,
+            fps
+        );
+        const holdClip = THREE.AnimationUtils.subclip(
+            clip,
+            `${animName}_hold`,
+            startFrame,
+            endFrame,
+            fps
+        );
+
+        const introAction = playAnimationClip(introClip, {
+            loop: false,
+            fadeDuration,
+            name: animName
+        });
+        currentAnimationLooping = true;
+
+        const onIntroFinished = (event) => {
+            if (event.action !== introAction) {
+                return;
+            }
+            if (currentMixer) {
+                currentMixer.removeEventListener('finished', onIntroFinished);
+            }
+            if (pendingIdleHandler === onIntroFinished) {
+                pendingIdleHandler = null;
+            }
+            if (currentAction !== introAction || !currentMixer) {
+                return;
+            }
+            const holdAction = currentMixer.clipAction(holdClip);
+            holdAction.reset();
+            holdAction.setLoop(THREE.LoopPingPong, Infinity);
+            holdAction.clampWhenFinished = false;
+            holdAction.crossFadeFrom(introAction, 0.12, false);
+            holdAction.play();
+            currentAction = holdAction;
+            currentAnimationClip = holdClip;
+            currentAnimationLooping = true;
+            currentAnimationName = animName;
+        };
+
+        pendingIdleHandler = onIntroFinished;
+        currentMixer.addEventListener('finished', onIntroFinished);
+        return introAction;
+    }
+
 
     // ============================================================
     // STOP CURRENT ANIMATION
     // ============================================================
 
     function stopAnimation() {
+
+        clearPendingIdleTransition();
 
         if (!currentAction) {
 
@@ -899,6 +1116,8 @@
         currentAction = null;
 
         currentAnimationClip = null;
+        currentAnimationName = null;
+        currentAnimationLooping = false;
 
 
         /*
@@ -958,11 +1177,161 @@
     // ============================================================
 
     /*
-     * These functions are intentionally exposed for your
-     * AI behavior system.
-     *
-     * There is NO face editor in the renderer.
+     * Smooth emotion blending + direct expression control.
+     * Supports both VRM 1.0 preset names (happy/angry/sad/relaxed/surprised)
+     * and VRM 0.x / custom blendshape names (joy/sorrow/fun/Surprised).
+     * Never clobbers active mouth lip-sync visemes or natural blinking.
      */
+
+    const emotionExpressionAliases = {
+        happy: ['happy', 'joy', 'Joy', 'Happy'],
+        angry: ['angry', 'Angry'],
+        sad: ['sad', 'sorrow', 'Sorrow', 'Sad'],
+        relaxed: ['relaxed', 'fun', 'Fun', 'Relaxed'],
+        surprised: ['surprised', 'Surprised', 'surprise', 'Surprise'],
+        neutral: ['neutral', 'Neutral']
+    };
+
+    const canonicalEmotionKeys = [
+        'happy',
+        'angry',
+        'sad',
+        'relaxed',
+        'surprised'
+    ];
+
+    const emotionTargets = new Map();
+    const emotionCurrent = new Map();
+    let emotionHoldTimeout = null;
+    let activeEmotionName = 'neutral';
+
+    function resolveEmotionExpressionName(emotionName, availableNames) {
+        const raw = String(emotionName || '').trim();
+        if (!raw) {
+            return null;
+        }
+        if (availableNames.has(raw)) {
+            return raw;
+        }
+
+        const lower = raw.toLowerCase();
+        const aliases = emotionExpressionAliases[lower] || [raw];
+
+        for (const candidate of aliases) {
+            if (availableNames.has(candidate)) {
+                return candidate;
+            }
+        }
+
+        const lowerMap = new Map();
+        for (const name of availableNames) {
+            lowerMap.set(String(name).toLowerCase(), name);
+        }
+
+        for (const candidate of aliases) {
+            const found = lowerMap.get(String(candidate).toLowerCase());
+            if (found) {
+                return found;
+            }
+        }
+
+        return null;
+    }
+
+    function clearEmotionHoldTimeout() {
+        if (emotionHoldTimeout) {
+            clearTimeout(emotionHoldTimeout);
+            emotionHoldTimeout = null;
+        }
+    }
+
+    function clearEmotions() {
+        clearEmotionHoldTimeout();
+        activeEmotionName = 'neutral';
+        for (const key of emotionTargets.keys()) {
+            emotionTargets.set(key, 0);
+        }
+        const availableNames = getExpressionNameSet();
+        for (const key of canonicalEmotionKeys) {
+            const resolved = resolveEmotionExpressionName(key, availableNames);
+            if (resolved) {
+                emotionTargets.set(resolved, 0);
+            }
+        }
+    }
+
+    function setEmotion(emotionName, weight = 0.75, options = {}) {
+        if (!currentVrm?.expressionManager) {
+            return;
+        }
+
+        clearEmotionHoldTimeout();
+
+        const { holdMs = 12000 } = options;
+        const availableNames = getExpressionNameSet();
+        const canonical = String(emotionName || 'neutral').trim().toLowerCase();
+        const clampedWeight = Math.max(0, Math.min(1, Number(weight) || 0));
+
+        // Zero all currently tracked emotion targets first
+        for (const key of emotionTargets.keys()) {
+            emotionTargets.set(key, 0);
+        }
+        for (const key of canonicalEmotionKeys) {
+            const resolved = resolveEmotionExpressionName(key, availableNames);
+            if (resolved) {
+                emotionTargets.set(resolved, 0);
+            }
+        }
+
+        if (canonical === 'neutral' || clampedWeight <= 0.001) {
+            activeEmotionName = 'neutral';
+            return;
+        }
+
+        const resolved = resolveEmotionExpressionName(emotionName, availableNames);
+        if (!resolved) {
+            console.warn('Expression not found on VRM:', emotionName);
+            activeEmotionName = 'neutral';
+            return;
+        }
+
+        emotionTargets.set(resolved, clampedWeight);
+        activeEmotionName = canonical;
+
+        if (holdMs && holdMs > 0) {
+            emotionHoldTimeout = setTimeout(() => {
+                emotionHoldTimeout = null;
+                clearEmotions();
+            }, holdMs);
+        }
+    }
+
+    function updateEmotions(deltaTime) {
+        const manager = currentVrm?.expressionManager;
+        if (!manager || emotionTargets.size === 0) {
+            return;
+        }
+
+        const lerpAlpha = 1 - Math.exp(-Math.min(deltaTime, 0.1) * 8.0);
+        // While speaking, gently duck full-face emotion morphs in proportion
+        // to mouth openness so VRM 0.x emotion blendshapes never lock the mouth
+        // shut while eyes and eyebrows stay expressive.
+        const speechDuck = speechActive
+            ? Math.max(0.28, 1.0 - currentMouthOpen * 0.72)
+            : 1.0;
+
+        for (const [exprName, target] of emotionTargets.entries()) {
+            const prev = emotionCurrent.has(exprName)
+                ? emotionCurrent.get(exprName)
+                : (manager.getValue(exprName) || 0);
+            let next = prev + (target - prev) * lerpAlpha;
+            if (Math.abs(target - next) < 0.004) {
+                next = target;
+            }
+            emotionCurrent.set(exprName, next);
+            manager.setValue(exprName, next * speechDuck);
+        }
+    }
 
     function setExpression(
         expressionName,
@@ -986,10 +1355,21 @@
 
         }
 
+        const availableNames = getExpressionNameSet();
+        const resolved =
+            resolveEmotionExpressionName(expressionName, availableNames)
+            || expressionName;
+
+        const clamped = Math.max(0, Math.min(1, Number(weight) || 0));
+
+        // Keep the smooth emotion map in sync so manual sliders stay put.
+        clearEmotionHoldTimeout();
+        emotionTargets.set(resolved, clamped);
+        emotionCurrent.set(resolved, clamped);
 
         currentVrm.expressionManager.setValue(
-            expressionName,
-            weight
+            resolved,
+            clamped
         );
 
     }
@@ -1003,9 +1383,49 @@
 
         }
 
+        clearEmotionHoldTimeout();
+        emotionTargets.clear();
+        emotionCurrent.clear();
+        activeEmotionName = 'neutral';
+
+        if (speechActive) {
+            // Reset non-mouth expressions without killing lip-sync
+            const availableNames = getExpressionNameSet();
+            for (const key of canonicalEmotionKeys) {
+                const resolved = resolveEmotionExpressionName(key, availableNames);
+                if (resolved) {
+                    currentVrm.expressionManager?.setValue(resolved, 0);
+                }
+            }
+            return;
+        }
 
         currentVrm.expressionManager?.resetValues();
 
+    }
+
+    function getAvailableExpressions() {
+        return Array.from(getExpressionNameSet()).sort((a, b) =>
+            String(a).localeCompare(String(b))
+        );
+    }
+
+    function getState() {
+        const emotionsObj = {};
+        for (const [k, v] of emotionCurrent.entries()) {
+            if (v > 0.005) {
+                emotionsObj[k] = Number(v.toFixed(2));
+            }
+        }
+        return {
+            loaded: Boolean(currentVrm),
+            modelName: VRM_MODEL_NAME,
+            currentAnimation: currentAnimationName,
+            isLooping: currentAnimationLooping,
+            activeEmotion: activeEmotionName,
+            emotions: emotionsObj,
+            availableExpressions: getAvailableExpressions()
+        };
     }
 
 
@@ -1047,6 +1467,7 @@
     ];
 
     let speechActive = false;
+    let currentMouthOpen = 0;
     let speechText = '';
     let speechStartedAt = 0;
     let speechPhonemeIndex = 0;
@@ -1290,6 +1711,7 @@
             }
 
             mouthLevel = 0;
+            currentMouthOpen = 0;
 
             if (t < 1) {
                 fadeMouthRaf = requestAnimationFrame(tick);
@@ -1342,6 +1764,7 @@
         }
 
         const viseme = chooseVisemeFromText(speechText);
+        currentMouthOpen = openAmount;
         setMouthViseme(viseme, openAmount);
     }
 
@@ -1670,6 +2093,12 @@
         // Animation
         playVRMA,
 
+        playEmote,
+
+        playHoldLoop,
+
+        returnToIdle,
+
         stopAnimation,
 
         pauseAnimation,
@@ -1679,7 +2108,14 @@
         // Expressions
         setExpression,
 
+        setEmotion,
+
+        clearEmotions,
+
         resetExpressions,
+
+        getAvailableExpressions,
+
         startSpeech,
         stopSpeech,
         startNaturalBlink,
@@ -1702,6 +2138,8 @@
 
         // State
         getCurrentAction,
+
+        getState,
 
         // Transparency toggle (requires alpha-enabled WebGL context)
         setTransparentMode: function (enabled) {
@@ -1776,11 +2214,13 @@
 
         if (currentVrm) {
 
+            updateSpeech();
+
+            updateEmotions(deltaTime);
+
             currentVrm.update(
                 deltaTime
             );
-
-            updateSpeech();
 
         }
 
@@ -1928,8 +2368,7 @@
 
         // Initial expression state.
         resetExpressions();
-        setExpression('happy', 0.65);
-        setExpression('neutral', 1.0);
+        setEmotion('happy', 0.65, { holdMs: 0 });
 
         // Show the finished scene only after everything above is ready.
         showRenderer();
@@ -1938,7 +2377,8 @@
         if (greetingAnimationClip) {
             playAnimationClip(greetingAnimationClip, {
                 loop: false,
-                fadeDuration: 0
+                fadeDuration: 0,
+                name: 'Greeting.vrma'
             });
         }
 
@@ -1947,18 +2387,18 @@
 
         // After seven seconds, clear the greeting expression
         // and transition into the looping idle animation.
-        if (greetingTimeout) {
-            clearTimeout(greetingTimeout);
-        }
+        clearPendingIdleTransition();
 
         greetingTimeout = setTimeout(() => {
 
-            resetExpressions();
+            greetingTimeout = null;
+            clearEmotions();
 
             if (idleAnimationClip) {
                 playAnimationClip(idleAnimationClip, {
                     loop: true,
-                    fadeDuration: CROSSFADE_DURATION
+                    fadeDuration: CROSSFADE_DURATION,
+                    name: 'idle.vrma'
                 });
             }
 

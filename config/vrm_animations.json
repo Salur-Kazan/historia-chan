@@ -1,0 +1,22 @@
+{
+  "auto_react_enabled": true,
+  "enabled_animations": [
+    "Angry.vrma",
+    "Blush.vrma",
+    "Clapping.vrma",
+    "Goodbye.vrma",
+    "Jump.vrma",
+    "LookAround.vrma",
+    "ModelPose.vrma",
+    "PeaceSign.vrma",
+    "Relax.vrma",
+    "Sad.vrma",
+    "Shoot.vrma",
+    "Showcase.vrma",
+    "Sleepy.vrma",
+    "Spin.vrma",
+    "Squat.vrma",
+    "Surprised.vrma",
+    "Thinking.vrma"
+  ]
+}

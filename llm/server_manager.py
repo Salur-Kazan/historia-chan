@@ -108,6 +108,7 @@ class LlamaServerSettings:
     server_executable: str = ""
     model_path: str = ""
     mmproj_path: str = ""
+    mtp_path: str = ""
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     ctx_size: int = DEFAULT_CTX_SIZE
@@ -166,6 +167,7 @@ class LlamaServerSettings:
             server_executable=str(options.get("llm_server_path", "")).strip(),
             model_path=str(options.get("llm_model_path", "")).strip(),
             mmproj_path=str(options.get("llm_mmproj_path", "")).strip(),
+            mtp_path=str(options.get("llm_mtp_path", "")).strip(),
             host=host,
             port=_safe_int(options.get("llm_server_port", DEFAULT_PORT), DEFAULT_PORT, 1, 65535),
             ctx_size=_safe_int(options.get("llm_ctx_size", DEFAULT_CTX_SIZE), DEFAULT_CTX_SIZE, 0, 1048576),
@@ -221,6 +223,7 @@ class LlamaServerSettings:
             self.server_executable,
             self.model_path,
             self.mmproj_path,
+            self.mtp_path,
             self.host,
             self.port,
             self.ctx_size,
@@ -277,6 +280,13 @@ class LlamaServerSettings:
                 )
             cmd.extend(["--mmproj", mmproj])
 
+        mtp = self.mtp_path.strip()
+        if mtp:
+            if not Path(mtp).is_file():
+                raise FileNotFoundError(
+                    f"MTP draft model (--spec-draft-model) file not found: {mtp}"
+                )
+
         if self.ctx_size > 0:
             cmd.extend(["-c", str(self.ctx_size)])
 
@@ -296,6 +306,15 @@ class LlamaServerSettings:
                     if tok:
                         cleaned_tokens.append(tok)
                 extra_tokens = cleaned_tokens
+
+        if mtp:
+            cmd.extend(["--spec-draft-model", mtp])
+            has_spec_type = any(
+                tok == "--spec-type" or tok.startswith("--spec-type=")
+                for tok in extra_tokens
+            )
+            if not has_spec_type:
+                cmd.extend(["--spec-type", "draft-mtp"])
 
         if self.vram_reserve_mb > 0:
             has_fit = any(

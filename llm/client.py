@@ -459,3 +459,182 @@ class LlamaCppClient:
             message["content"] = self._strip_thinking(message["content"])
 
         return data
+
+    def chat_with_tools_stream(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        extra_guideline: str | None = None,
+    ) -> Iterator[tuple[str, object]]:
+        """Stream a chat-completion request that may also emit tool calls.
+
+        Yields:
+          - ``("token", str)`` for each visible answer chunk as it arrives
+            (with ``<think>...</think>`` and ``<reasoning>...</reasoning>``
+            blocks filtered out on the fly).
+          - ``("done", dict)`` once at the end with the assembled
+            ``{"role": "assistant", "content": ..., "tool_calls": ..., "finish_reason": ...}``.
+        """
+        payload: dict = {
+            "model": self.config.model,
+            "messages": self._build_messages(
+                messages,
+                include_tools=bool(tools) or bool(extra_guideline),
+                extra_guideline=extra_guideline,
+            ),
+            "temperature": 0.35,
+            "stream": True,
+        }
+
+        if tools:
+            payload["tools"] = tools
+
+        raw_parts: list[str] = []
+        tool_calls_by_index: dict[int, dict] = {}
+        finish_reason: str | None = None
+        suppress_stream = False
+
+        # Stateful filter for <think>...</think>, <reasoning>...</reasoning>,
+        # and text-shaped <function=...> tool calls.
+        pending = ""
+        in_hidden_tag: str | None = None  # "</think>" or "</reasoning>"
+
+        def _drain_pending(*, final: bool = False) -> str:
+            nonlocal pending, in_hidden_tag, suppress_stream
+            out: list[str] = []
+
+            while pending:
+                if suppress_stream:
+                    pending = ""
+                    break
+
+                if in_hidden_tag is not None:
+                    end_idx = pending.lower().find(in_hidden_tag)
+                    if end_idx != -1:
+                        pending = pending[end_idx + len(in_hidden_tag):]
+                        in_hidden_tag = None
+                        continue
+                    # Keep tail in case closing tag is split across chunks
+                    if not final and len(pending) > len(in_hidden_tag):
+                        pending = pending[-len(in_hidden_tag):]
+                    elif final:
+                        pending = ""
+                    break
+
+                lt_idx = pending.find("<")
+                if lt_idx == -1:
+                    out.append(pending)
+                    pending = ""
+                    break
+
+                if lt_idx > 0:
+                    out.append(pending[:lt_idx])
+                    pending = pending[lt_idx:]
+
+                lower_p = pending.lower()
+                if lower_p.startswith("<think>"):
+                    pending = pending[len("<think>"):]
+                    in_hidden_tag = "</think>"
+                    continue
+                if lower_p.startswith("<reasoning>"):
+                    pending = pending[len("<reasoning>"):]
+                    in_hidden_tag = "</reasoning>"
+                    continue
+                if lower_p.startswith("<function="):
+                    suppress_stream = True
+                    pending = ""
+                    break
+
+                # If pending could still become one of the tags above, wait for more chunks
+                if not final and any(
+                    tag.startswith(lower_p)
+                    for tag in ("<think>", "<reasoning>", "<function=")
+                ):
+                    break
+
+                # Otherwise "<" is ordinary text (e.g. "<5 blocks")
+                out.append(pending[0])
+                pending = pending[1:]
+
+            return "".join(out)
+
+        with self.lease("chat_with_tools_stream"):
+            response = self._post(payload, stream=True)
+            try:
+                for line in response.iter_lines(decode_unicode=True):
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[len("data:"):].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+
+                    choice = choices[0]
+                    if choice.get("finish_reason"):
+                        finish_reason = choice.get("finish_reason")
+
+                    delta = choice.get("delta") or {}
+
+                    # Structured tool call deltas
+                    tc_deltas = delta.get("tool_calls")
+                    if tc_deltas:
+                        suppress_stream = True
+                        for tc in tc_deltas:
+                            idx = int(tc.get("index", 0))
+                            entry = tool_calls_by_index.setdefault(
+                                idx,
+                                {
+                                    "id": tc.get("id") or f"call_{idx}",
+                                    "type": tc.get("type") or "function",
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            if tc.get("id"):
+                                entry["id"] = tc["id"]
+                            if tc.get("type"):
+                                entry["type"] = tc["type"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                entry["function"]["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                entry["function"]["arguments"] += fn["arguments"]
+
+                    content_piece = delta.get("content")
+                    if content_piece:
+                        raw_parts.append(content_piece)
+                        if not suppress_stream:
+                            pending += content_piece
+                            safe = _drain_pending(final=False)
+                            if safe:
+                                yield ("token", safe)
+
+                if not suppress_stream and pending:
+                    safe = _drain_pending(final=True)
+                    if safe:
+                        yield ("token", safe)
+            finally:
+                response.close()
+
+        raw_full = "".join(raw_parts)
+        clean_full = self._strip_thinking(raw_full)
+        assembled_calls = [
+            tool_calls_by_index[idx]
+            for idx in sorted(tool_calls_by_index)
+        ] or None
+
+        yield (
+            "done",
+            {
+                "role": "assistant",
+                "content": clean_full,
+                "tool_calls": assembled_calls,
+                "finish_reason": finish_reason,
+            },
+        )

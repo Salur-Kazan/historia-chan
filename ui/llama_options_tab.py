@@ -236,6 +236,28 @@ class LlamaOptionsTab(QWidget):
         mmproj_hint.setObjectName("llamaHintLabel")
         mmproj_hint.setWordWrap(True)
 
+        # MTP draft model GGUF path (optional)
+        mtp_label = QLabel("MTP Draft Model (--spec-draft-model, optional)")
+        mtp_row = QHBoxLayout()
+        mtp_row.setSpacing(6)
+        self.mtp_path_edit = QLineEdit()
+        self.mtp_path_edit.setPlaceholderText("Leave empty if not using an MTP draft model")
+        self.browse_mtp_btn = QPushButton("Browse...")
+        self.browse_mtp_btn.clicked.connect(self._browse_mtp_file)
+        self.clear_mtp_btn = QPushButton("Clear")
+        self.clear_mtp_btn.clicked.connect(self._clear_mtp)
+        mtp_row.addWidget(self.mtp_path_edit, 1)
+        mtp_row.addWidget(self.browse_mtp_btn)
+        mtp_row.addWidget(self.clear_mtp_btn)
+
+        mtp_hint = QLabel(
+            "Select the matching MTP .gguf draft model for faster generation "
+            "via speculative decoding (passes --spec-draft-model and --spec-type draft-mtp "
+            "unless overridden in extra CLI arguments)."
+        )
+        mtp_hint.setObjectName("llamaHintLabel")
+        mtp_hint.setWordWrap(True)
+
         # Host / Port / Context / GPU Layers grid
         params_grid = QGridLayout()
         params_grid.setHorizontalSpacing(10)
@@ -356,6 +378,9 @@ class LlamaOptionsTab(QWidget):
         mgd_layout.addWidget(mmproj_label)
         mgd_layout.addLayout(mmproj_row)
         mgd_layout.addWidget(mmproj_hint)
+        mgd_layout.addWidget(mtp_label)
+        mgd_layout.addLayout(mtp_row)
+        mgd_layout.addWidget(mtp_hint)
         mgd_layout.addLayout(params_grid)
         mgd_layout.addLayout(vram_row)
         mgd_layout.addWidget(self.vram_reserve_hint)
@@ -471,6 +496,9 @@ class LlamaOptionsTab(QWidget):
             self.mmproj_path_edit.setText(
                 str(options.get("llm_mmproj_path", ""))
             )
+            self.mtp_path_edit.setText(
+                str(options.get("llm_mtp_path", ""))
+            )
             self.host_edit.setText(
                 str(options.get("llm_server_host", DEFAULT_HOST))
             )
@@ -526,6 +554,7 @@ class LlamaOptionsTab(QWidget):
         self.server_path_edit.editingFinished.connect(self._on_any_change)
         self.model_path_edit.editingFinished.connect(self._on_any_change)
         self.mmproj_path_edit.editingFinished.connect(self._on_any_change)
+        self.mtp_path_edit.editingFinished.connect(self._on_any_change)
         self.host_edit.editingFinished.connect(self._on_any_change)
         self.port_spin.valueChanged.connect(self._on_any_change)
         self.ctx_spin.valueChanged.connect(self._on_any_change)
@@ -544,6 +573,7 @@ class LlamaOptionsTab(QWidget):
             "llm_server_path": self.server_path_edit.text().strip(),
             "llm_model_path": self.model_path_edit.text().strip(),
             "llm_mmproj_path": self.mmproj_path_edit.text().strip(),
+            "llm_mtp_path": self.mtp_path_edit.text().strip(),
             "llm_server_host": self.host_edit.text().strip() or DEFAULT_HOST,
             "llm_server_port": int(self.port_spin.value()),
             "llm_ctx_size": int(self.ctx_spin.value()),
@@ -664,6 +694,23 @@ class LlamaOptionsTab(QWidget):
     def _clear_mmproj(self) -> None:
         if self.mmproj_path_edit.text():
             self.mmproj_path_edit.clear()
+            self._on_any_change()
+
+    def _browse_mtp_file(self) -> None:
+        initial = self.mtp_path_edit.text().strip() or self.model_path_edit.text().strip()
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select MTP Draft Model (--spec-draft-model) GGUF File",
+            self._start_dir(initial),
+            "GGUF Files (*.gguf);;All Files (*)",
+        )
+        if path:
+            self.mtp_path_edit.setText(path)
+            self._on_any_change()
+
+    def _clear_mtp(self) -> None:
+        if self.mtp_path_edit.text():
+            self.mtp_path_edit.clear()
             self._on_any_change()
 
     # --------------------------------------------------------

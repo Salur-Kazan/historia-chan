@@ -81,8 +81,8 @@ def _require_desktop_dependencies() -> None:
     is 3.14 on this machine - fails inside ``memory/embeddings.py``, which
     hides the actual cause: the wrong Python was started.
     """
-    if _is_android():
-        # The phone bundles its own dependencies; nothing to check here.
+    if _is_android() or bool(getattr(sys, "frozen", False)):
+        # Android and PyInstaller standalone bundles carry their own deps.
         return
 
     try:
@@ -117,6 +117,10 @@ def _require_desktop_dependencies() -> None:
 
 
 def run_app() -> None:
+    if bool(getattr(sys, "frozen", False)):
+        import multiprocessing
+        multiprocessing.freeze_support()
+
     _use_bundled_http_dependencies()
     _require_desktop_dependencies()
 

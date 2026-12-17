@@ -43,11 +43,12 @@ NICE_TO_HAVE_IN_MINDCRAFT: tuple[str, ...] = (
 
 
 def repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent.parent
+    from app_paths import bundle_dir
+    return bundle_dir()
 
 
 def plugin_source() -> Path:
-    return Path(__file__).resolve().parent / "mindcraft" / "plugins" / PLUGIN_DIR_NAME / PLUGIN_FILE_NAME
+    return repo_root() / "gaming" / "minecraft" / "mindcraft" / "plugins" / PLUGIN_DIR_NAME / PLUGIN_FILE_NAME
 
 
 def plugin_target(mindcraft_dir: Path) -> Path:

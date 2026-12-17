@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Historia-chan
+Comment=Local AI VTuber and desktop companion
+Exec=Historia-chan
+Icon=historia-chan
+Terminal=false
+Categories=Utility;AudioVideo;
+StartupWMClass=Historia-chan

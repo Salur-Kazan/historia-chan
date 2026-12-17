@@ -18,10 +18,12 @@ from __future__ import annotations
 from typing import Iterable
 import threading
 
-from . import desktop, shell
+from . import desktop, files, scheduler, shell
 
 _TOOL_MODULES = (
     shell,
+    files,
+    scheduler,
     desktop,
 )
 

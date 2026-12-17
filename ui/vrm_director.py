@@ -246,10 +246,12 @@ def discover_vrma_files(vrma_dir: Path) -> list[str]:
 class VrmAnimationConfig:
     """Loads and saves user-selected VRMA animations and reactivity settings."""
 
-    def __init__(self, project_root: Path) -> None:
+    def __init__(self, project_root: Path, config_dir: Path | None = None) -> None:
         self.project_root = Path(project_root)
         self.vrma_dir = self.project_root / "assets" / "vrma"
-        self.config_path = self.project_root / "config" / "vrm_animations.json"
+        self._bundled_config_path = self.project_root / "config" / "vrm_animations.json"
+        cfg_root = Path(config_dir) if config_dir is not None else (self.project_root / "config")
+        self.config_path = cfg_root / "vrm_animations.json"
 
         self.auto_react_enabled: bool = True
         self.enabled_animations: list[str] = []
@@ -266,9 +268,10 @@ class VrmAnimationConfig:
         available = self.available_animations()
         available_set = set(available)
 
-        if self.config_path.is_file():
+        source_path = self.config_path if self.config_path.is_file() else self._bundled_config_path
+        if source_path.is_file():
             try:
-                data = json.loads(self.config_path.read_text(encoding="utf-8"))
+                data = json.loads(source_path.read_text(encoding="utf-8"))
                 self.auto_react_enabled = bool(
                     data.get("auto_react_enabled", True)
                 )

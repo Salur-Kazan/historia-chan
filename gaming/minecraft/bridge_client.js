@@ -37,7 +37,7 @@ const { createRequire } = require('module');
 
 const MC_DIR = path.resolve(__dirname); // gaming/minecraft
 const MINDCRAFT_DIR = process.env.MINECRAFT_DIR || '/home/SalurKazan/Files/LLM/mindcraft';
-const RUNTIME_DIR = path.join(MC_DIR, '.runtime');
+const RUNTIME_DIR = process.env.HISTORIA_MINECRAFT_RUNTIME_DIR || path.join(MC_DIR, '.runtime');
 
 const MINECRAFT_HOST = process.env.MINECRAFT_HOST || '127.0.0.1';
 const MINECRAFT_PORT = parseInt(process.env.MINECRAFT_PORT || '55916', 10);
@@ -168,7 +168,9 @@ async function prepareRuntimeFiles(modelId) {
     }
     fs.writeFileSync(profileDst, JSON.stringify(profileJson, null, 2));
 
-    const overridesJson = JSON.parse(overridesRaw.replace(/__HISTORIA_MINECRAFT__/g, MC_DIR));
+    const overridesJson = JSON.parse(
+        overridesRaw.replace(/__HISTORIA_MINECRAFT__/g, MC_DIR.replace(/\\/g, '/')),
+    );
     overridesJson.profiles = [profileDst];
     overridesJson.host = MINECRAFT_HOST;
     overridesJson.port = MINECRAFT_PORT;

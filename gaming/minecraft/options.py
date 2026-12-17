@@ -108,12 +108,9 @@ DEFAULT_MINECRAFT_OPTIONS: dict[str, object] = {
 
 
 def minecraft_options_file() -> Path:
-    """``config/minecraft_options.json`` (repo root relative)."""
-    return (
-        Path(__file__).resolve().parent.parent.parent
-        / "config"
-        / "minecraft_options.json"
-    )
+    """``config/minecraft_options.json`` inside the writable config directory."""
+    from app_paths import config_dir
+    return config_dir() / "minecraft_options.json"
 
 
 def default_minecraft_options() -> dict[str, object]:

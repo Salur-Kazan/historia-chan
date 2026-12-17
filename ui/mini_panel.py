@@ -1003,6 +1003,7 @@ class MiniFloatingWidget(QWidget):
         self.text_input = QPlainTextEdit()
         self.text_input.setObjectName("miniTextInput")
         self.text_input.setPlaceholderText("Write to Historia... (Ctrl+V for image)")
+        self.text_input.document().setDocumentMargin(2)
         self.text_input.setFixedHeight(38)
         self.text_input.installEventFilter(self)
         self.text_input.textChanged.connect(self._on_text_input_changed)
@@ -1109,7 +1110,7 @@ class MiniFloatingWidget(QWidget):
                 color: #ffffff;
                 border: 1px solid rgba(255, 255, 255, 35);
                 border-radius: 10px;
-                padding: 6px 8px;
+                padding: 4px 8px;
                 font-size: 13px;
                 selection-background-color: rgba(184, 255, 245, 80);
             }
@@ -1287,7 +1288,24 @@ class MiniFloatingWidget(QWidget):
             """
         )
 
+        self._sync_text_input_height()
         self._apply_compact_size(preserve_bottom=False)
+
+    def _sync_text_input_height(self) -> None:
+        """Ensure the input viewport fits at least one full line.
+
+        QPlainTextEdit computes its vertical scroll pageStep in lines; if the
+        viewport is shorter than one line plus document margins, pageStep drops
+        to 0 and deleting wrapped text leaves the scrollbar past the last block
+        (firstVisibleBlock becomes invalid, hiding all text).
+        """
+        self.text_input.ensurePolished()
+        fm = self.text_input.fontMetrics()
+        line_height = max(fm.height(), fm.lineSpacing())
+        doc_margin = int(round(self.text_input.document().documentMargin()))
+        # Border (2px) + vertical padding (8px) + document margins + 6px buffer.
+        min_height = max(38, line_height + doc_margin * 2 + 16)
+        self.text_input.setFixedHeight(min_height)
 
     # --- transparent webview management ---------------------
 
@@ -1498,6 +1516,9 @@ class MiniFloatingWidget(QWidget):
             self.ptt_btn.setEnabled(not self._busy)
 
     def _on_text_input_changed(self) -> None:
+        if not self.text_input.firstVisibleBlock().isValid():
+            self.text_input.verticalScrollBar().setValue(0)
+            self.text_input.ensureCursorVisible()
         if self._busy:
             return
         if self.text_input.toPlainText().strip():

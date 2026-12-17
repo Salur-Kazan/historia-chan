@@ -73,7 +73,8 @@ MOD_FILE_SUFFIXES: frozenset[str] = frozenset({".jar", ".zip"})
 # ============================================================
 
 def default_skin_file() -> Path:
-    return Path(__file__).resolve().parent / SKIN_FILE_NAME
+    from app_paths import bundle_dir
+    return bundle_dir() / "gaming" / "minecraft" / SKIN_FILE_NAME
 
 
 def png_size(path: Path) -> tuple[int, int] | None:

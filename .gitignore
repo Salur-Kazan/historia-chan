@@ -1,5 +1,6 @@
 config/system_options.json
 config/character_customization.json
+config/reminders.json
 memory/memory_databases/
 /memory/__pycache__
 /llm/__pycache__
@@ -26,3 +27,11 @@ discord_bot.py
 *.apk
 *.aab
 .vscode/settings.json
+
+# Desktop standalone packaging outputs (PyInstaller, AppImage, Inno Setup)
+/build/
+/dist/
+/AppDir/
+/*.AppImage
+/packaging/out/
+/.venv-build/

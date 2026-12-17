@@ -85,7 +85,8 @@ class LlamaCppClient:
         server_manager: LlamaServerManager | None = None,
     ) -> None:
         self.config = config or LlamaCppConfig()
-        self.avatar_dir = Path(__file__).resolve().parent.parent / "avatar"
+        from app_paths import avatar_dir as _avatar_dir
+        self.avatar_dir = _avatar_dir()
         self.character_dir: str | Path | None = character_dir
         self.server_manager: LlamaServerManager | None = server_manager
 

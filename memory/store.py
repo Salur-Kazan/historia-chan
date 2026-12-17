@@ -57,7 +57,8 @@ TABLE_NAME = "memories"
 
 def default_database_root() -> Path:
     """The folder that holds one LanceDB directory per category."""
-    return Path(__file__).resolve().parent / "memory_databases"
+    from app_paths import memory_dir
+    return memory_dir() / "memory_databases"
 
 
 def _now() -> str:

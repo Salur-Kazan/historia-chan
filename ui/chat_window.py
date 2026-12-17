@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QStackedLayout,
     QStackedWidget,
+    QSystemTrayIcon,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -87,7 +88,9 @@ from llm.server_manager import (
 from memory.store import MemoryStore
 from memory.extractor import MemoryExtractor
 from memory.worker import MemoryWorker
+from app_paths import bundle_dir, config_dir as app_config_dir
 import agent_tools
+from agent_tools import scheduler as reminder_scheduler
 from ui.agent_tools_tab import AgentToolsTab
 from ui.llama_options_tab import LlamaOptionsTab
 from ui.memory_workbench import MemoryWorkbenchWidget
@@ -145,6 +148,12 @@ class _LlamaServerQtBridge(QObject):
 
     status_changed = Signal(object)
     log_line = Signal(str)
+
+
+class _ReminderQtBridge(QObject):
+    """Marshals background reminder-fired callbacks onto Qt's GUI thread."""
+
+    reminder_fired = Signal(dict, bool)
 
 
 # ============================================================
@@ -301,9 +310,14 @@ class ChatWindow(QMainWindow):
         self._viewer_server_owners: set[str] = set()
         self._main_viewer_suspended: bool = False
 
-        self.viewer_directory = Path(__file__).resolve().parent.parent
+        self.viewer_directory = bundle_dir()
+        self.config_dir = app_config_dir()
+        self.config_dir.mkdir(parents=True, exist_ok=True)
 
-        self.vrm_anim_config = VrmAnimationConfig(self.viewer_directory)
+        self.vrm_anim_config = VrmAnimationConfig(
+            self.viewer_directory,
+            config_dir=self.config_dir,
+        )
         self._turn_tag_filter: StreamingTagFilter | None = None
         self._turn_reaction_applied: bool = False
         self._vrm_thinking_active: bool = False
@@ -327,9 +341,6 @@ class ChatWindow(QMainWindow):
             host="127.0.0.1",
             port=8000,
         )
-
-        self.config_dir = Path(__file__).resolve().parent.parent / "config"
-        self.config_dir.mkdir(exist_ok=True)
 
         self.system_options_file = self.config_dir / "system_options.json"
         self.character_customization_file = self.config_dir / "character_customization.json"
@@ -2557,6 +2568,12 @@ class ChatWindow(QMainWindow):
         # Mini panel, right-edge sliding dock, system tray, and global hotkeys.
         self.mini_panel = MiniPanelController(self)
         self.mini_panel.apply_options(self.system_options)
+
+        # Resume persisted reminders and route tray-icon fallback notifications.
+        self._reminder_bridge = _ReminderQtBridge(self)
+        self._reminder_bridge.reminder_fired.connect(self._on_reminder_fired)
+        reminder_scheduler.add_listener(self._reminder_bridge.reminder_fired.emit)
+        reminder_scheduler.start()
 
         # Sync client/memory URLs, top-bar/mini-panel Unload buttons, and
         # optionally auto-start managed llama-server if policy is Always Open.
@@ -5575,6 +5592,18 @@ class ChatWindow(QMainWindow):
             self.enter_mini_mode()
             return
 
+        if getattr(self, "_reminder_bridge", None) is not None:
+            try:
+                reminder_scheduler.remove_listener(
+                    self._reminder_bridge.reminder_fired.emit
+                )
+            except Exception:
+                pass
+        try:
+            reminder_scheduler.stop()
+        except Exception as exc:
+            print(f"Error stopping reminder scheduler: {exc}")
+
         if getattr(self, "mini_panel", None) is not None:
             self.mini_panel.shutdown()
 
@@ -5697,6 +5726,22 @@ class ChatWindow(QMainWindow):
         self.system_options.update(updated)
         self.save_system_options()
         self.apply_llama_server_options(initial=False)
+
+    def _on_reminder_fired(self, reminder: dict, notified_externally: bool) -> None:
+        title = str(reminder.get("title") or "Historia Reminder")
+        message = str(
+            reminder.get("display_message") or reminder.get("message") or "Reminder"
+        )
+        if not notified_externally:
+            mini = getattr(self, "mini_panel", None)
+            tray = getattr(mini, "tray_icon", None) if mini is not None else None
+            if tray is not None and QSystemTrayIcon.isSystemTrayAvailable():
+                tray.showMessage(
+                    title,
+                    message,
+                    QSystemTrayIcon.MessageIcon.Information,
+                    10000,
+                )
 
     def on_agent_tools_changed(self, tool_states: dict) -> None:
         resolved = agent_tools.resolve_enabled_map(tool_states)
@@ -6295,7 +6340,7 @@ def run_app() -> None:
     app = QApplication([])
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(
-        create_historia_tray_icon(Path(__file__).resolve().parent.parent)
+        create_historia_tray_icon(bundle_dir())
     )
 
     window = ChatWindow()

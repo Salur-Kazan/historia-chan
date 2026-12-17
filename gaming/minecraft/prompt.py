@@ -67,7 +67,8 @@ def _note() -> str:
     built-in text below. A missing note is not an error; the game block
     still has to describe the commands.
     """
-    path = Path(__file__).resolve().parents[2] / "avatar" / "system" / NOTE_FILENAME
+    from app_paths import avatar_dir
+    path = avatar_dir() / "system" / NOTE_FILENAME
     try:
         text = path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError):

@@ -39,9 +39,11 @@ from gaming.minecraft.commands import CommandCatalog
 from gaming.minecraft.state import OFF, MinecraftRuntime
 
 
+from app_paths import bundle_dir, data_dir, is_frozen
+
 logger = logging.getLogger(__name__)
 
-BRIDGE_SCRIPT = Path(__file__).resolve().parent / "bridge_client.js"
+BRIDGE_SCRIPT = bundle_dir() / "gaming" / "minecraft" / "bridge_client.js"
 
 # One Minecraft chat line. mineflayer sends a single chat packet per message
 # and the game drops anything longer, so a reply has to fit a bubble.
@@ -255,6 +257,11 @@ class MinecraftBridge:
                 ),
             }
         )
+
+        if is_frozen():
+            environment["HISTORIA_MINECRAFT_RUNTIME_DIR"] = str(
+                data_dir() / "minecraft_runtime"
+            )
 
         try:
             self._process = subprocess.Popen(

@@ -260,7 +260,8 @@ def _format_timestamp(iso_text: str) -> str:
 
 
 def _default_system_options_path() -> Path:
-    return Path(__file__).resolve().parents[1] / "config" / "system_options.json"
+    from app_paths import config_dir
+    return config_dir() / "system_options.json"
 
 
 class MemoryWorkbenchWidget(QWidget):

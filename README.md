@@ -163,9 +163,6 @@ Pressing **Reset Chat** ends the current session. The app creates a concise prev
 ## LLM roles
 The main chat model and memory model are intentionally separate. A stronger model can handle natural conversation while a small deterministic/JSON-oriented model handles memory extraction. This keeps the memory prompt small and the memory workload asynchronous so it does not block the chat UI.
 
-## Expressions and animations
-Historia's model do expressions according to the chat mood at model screen. It smiles, laughs, smirks, becomes angry, becomes sad and this shows on her face. To make this interactions better, Historia supports this expressions with animations to show emotions better to user.
-
 ## Learning
 
 When a task is given to Historia, like playing a game with user, it will learn playing that game if it doesn't know anything about it and train itself in the process.

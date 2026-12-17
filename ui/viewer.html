@@ -1010,9 +1010,10 @@
         }
 
         const {
-            holdStartFrac = 0.25,
-            holdEndFrac = 0.68,
-            fadeDuration = 0.45
+            holdStartFrac = 0.36,
+            holdEndFrac = 0.57,
+            fadeDuration = 0.45,
+            holdTimeScale = 0.75
         } = options;
 
         const resolvedUrl = resolveVRMAUrl(nameOrUrl);
@@ -1080,9 +1081,10 @@
             }
             const holdAction = currentMixer.clipAction(holdClip);
             holdAction.reset();
+            holdAction.timeScale = holdTimeScale;
             holdAction.setLoop(THREE.LoopPingPong, Infinity);
             holdAction.clampWhenFinished = false;
-            holdAction.crossFadeFrom(introAction, 0.12, false);
+            holdAction.crossFadeFrom(introAction, 0.2, false);
             holdAction.play();
             currentAction = holdAction;
             currentAnimationClip = holdClip;

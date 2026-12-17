@@ -133,4 +133,21 @@ def run_app() -> None:
 
 
 if __name__ == "__main__":
-    run_app()
+    if bool(getattr(sys, "frozen", False)):
+        try:
+            run_app()
+        except BaseException as exc:
+            if not isinstance(exc, (SystemExit, KeyboardInterrupt)):
+                try:
+                    import traceback
+                    from app_paths import data_dir
+                    log_dir = data_dir()
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    (log_dir / "crash.log").write_text(
+                        traceback.format_exc(), encoding="utf-8"
+                    )
+                except Exception:
+                    pass
+            raise
+    else:
+        run_app()

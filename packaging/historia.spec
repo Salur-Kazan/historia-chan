@@ -19,6 +19,7 @@ from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_dynamic_libs,
     collect_submodules,
+    copy_metadata,
 )
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
@@ -41,6 +42,13 @@ def _safe_collect_bins(pkg: str) -> list[tuple[str, str]]:
 def _safe_collect_subs(pkg: str) -> list[str]:
     try:
         return collect_submodules(pkg)
+    except Exception:
+        return []
+
+
+def _safe_copy_metadata(pkg: str) -> list[tuple[str, str]]:
+    try:
+        return copy_metadata(pkg)
     except Exception:
         return []
 
@@ -103,6 +111,11 @@ for pkg in (
     "segments",
     "csvw",
     "rfc3986",
+    "num2words",
+    "kernels",
+    "spacy",
+    "en_core_web_sm",
+    "thinc",
     "faster_whisper",
     "ctranslate2",
     "tokenizers",
@@ -116,8 +129,29 @@ for pkg in (
     datas += _safe_collect_data(pkg)
     binaries += _safe_collect_bins(pkg)
 
-for pkg in ("pynput", "lancedb", "rapidocr", "kokoro", "misaki"):
+for pkg in ("pynput", "lancedb", "rapidocr", "kokoro", "misaki", "kernels", "en_core_web_sm"):
     hiddenimports += _safe_collect_subs(pkg)
+
+# Package dist-info metadata queried at runtime via importlib.metadata
+for pkg in (
+    "spacy",
+    "en_core_web_sm",
+    "transformers",
+    "huggingface_hub",
+    "kernels",
+    "kokoro",
+    "misaki",
+    "tokenizers",
+    "safetensors",
+    "torch",
+    "numpy",
+    "tqdm",
+    "regex",
+    "requests",
+    "packaging",
+    "filelock",
+):
+    datas += _safe_copy_metadata(pkg)
 
 # Deduplicate while preserving order
 hiddenimports = list(dict.fromkeys(hiddenimports))

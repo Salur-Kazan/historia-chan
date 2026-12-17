@@ -11,6 +11,7 @@ set -euo pipefail
 #   .venv-build/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
 #   .venv-build/bin/pip install PySide6 requests numpy sounddevice faster-whisper \
 #       kokoro Pillow pynput beautifulsoup4 lancedb rapidocr evdev pyinstaller
+#   .venv-build/bin/python -m spacy download en_core_web_sm
 #   bash packaging/build_appimage.sh
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,6 +33,12 @@ echo "==> Using Python: ${PYTHON_BIN}"
 if ! "${PYTHON_BIN}" -m PyInstaller --version >/dev/null 2>&1; then
     echo "Error: PyInstaller is not installed in ${PYTHON_BIN}." >&2
     echo "Install it with: ${PYTHON_BIN} -m pip install pyinstaller" >&2
+    exit 1
+fi
+
+if ! "${PYTHON_BIN}" -c "import en_core_web_sm" >/dev/null 2>&1; then
+    echo "Error: spaCy model 'en_core_web_sm' is not installed in ${PYTHON_BIN}." >&2
+    echo "Install it with: ${PYTHON_BIN} -m spacy download en_core_web_sm" >&2
     exit 1
 fi
 
@@ -57,11 +64,16 @@ cat > "${APPDIR}/AppRun" <<'EOF'
 HERE="$(dirname "$(readlink -f "$0")")"
 export PATH="${HERE}/usr/bin:${PATH}"
 export QT_AUTO_SCREEN_SCALE_FACTOR=1
+# Avoid QtWebEngine Chromium sandbox failures inside FUSE-mounted AppImages.
+export QTWEBENGINE_DISABLE_SANDBOX="${QTWEBENGINE_DISABLE_SANDBOX:-1}"
 exec "${HERE}/usr/bin/Historia-chan" "$@"
 EOF
 chmod +x "${APPDIR}/AppRun"
 
 APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
+if [[ -z "${APPIMAGETOOL}" && -x "${REPO_ROOT}/appimagetool-x86_64.AppImage" ]]; then
+    APPIMAGETOOL="${REPO_ROOT}/appimagetool-x86_64.AppImage"
+fi
 if [[ -z "${APPIMAGETOOL}" ]]; then
     echo "Error: appimagetool was not found on PATH." >&2
     echo "Download it from: https://github.com/AppImage/appimagetool/releases/latest" >&2

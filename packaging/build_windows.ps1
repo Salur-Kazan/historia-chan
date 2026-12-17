@@ -10,6 +10,7 @@
 #   .venv-build\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cpu
 #   .venv-build\Scripts\pip install PySide6 requests numpy sounddevice faster-whisper `
 #       kokoro Pillow pynput beautifulsoup4 lancedb rapidocr pyinstaller
+#   .venv-build\Scripts\python -m spacy download en_core_web_sm
 #   powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1 -Version 0.1.0
 
 param(
